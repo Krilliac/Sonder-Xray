@@ -62,6 +62,24 @@ TEST("gguf: non power-of-two alignment is refused") {
     CHECK(!parse_gguf(data.data(), data.size(), data.size(), err).has_value());
 }
 
+TEST("gguf: tensor names up to 256 bytes parse, longer ones are refused") {
+    const std::string ok_name(256, 'a');
+    auto ok = testgguf::build({{ok_name, {8}, 0, 32}});
+    GgufError err;
+    auto m = parse_gguf(ok.data(), ok.size(), ok.size(), err);
+    REQUIRE(m.has_value());
+    REQUIRE(m->tensors.size() == 1);
+    CHECK_EQ(m->tensors[0].name, ok_name);
+
+    const std::string long_name(257, 'a');
+    auto bad = testgguf::build({{long_name, {8}, 0, 32}});
+    GgufError err2;
+    CHECK(!parse_gguf(bad.data(), bad.size(), bad.size(), err2).has_value());
+    CHECK(err2.message.find("tensor name") != std::string::npos);
+    CHECK(err2.message.find("257") != std::string::npos);
+    CHECK(err2.message.find("256") != std::string::npos);
+}
+
 TEST("gguf: read_gguf reads a file on disk") {
     const auto data = testgguf::build({{"blk.0.ffn_gate.weight", {64, 64}, 0, 64 * 64 * 4}}, 64);
     const std::string path = "xray_test_read.gguf";

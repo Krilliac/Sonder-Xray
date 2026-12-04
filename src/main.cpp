@@ -1,7 +1,9 @@
 // sonder-xray: see README.md.
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -51,7 +53,8 @@ const char* kUsage =
     "Options:\n"
     "  --interval MS           sample period (default 1000, minimum 100)\n"
     "  --table-interval S      resend the per-tensor table (xray.model.tensors) every S seconds\n"
-    "                          (default 60; 0 = once per model mapping)\n"
+    "                          (default 60; 0 = no timed resend; otherwise at least 1; a table is\n"
+    "                          also resent when a quarter of the event ring has filled since)\n"
     "  --listen HOST:PORT      producer address (default 127.0.0.1:11439)\n"
     "  --no-serve              do not serve telemetry\n"
     "  --token-file PATH       require this bearer token on every request\n"
@@ -136,6 +139,17 @@ struct AttachArgs {
     std::vector<std::string> origins;
 };
 
+// Whole argument must be a finite number >= 0. 0 stays 0 (no timed re-send);
+// anything between 0 and 1 is raised to 1 second.
+bool parse_table_interval(const std::string& s, double& out) {
+    if (s.empty() || std::isspace(static_cast<unsigned char>(s.front()))) return false;
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    if (end == s.c_str() || *end != '\0' || !std::isfinite(v) || v < 0.0) return false;
+    out = v == 0.0 ? 0.0 : std::max(1.0, v);
+    return true;
+}
+
 bool parse_attach(int argc, char** argv, AttachArgs& a) {
     for (int i = 2; i < argc; ++i) {
         const std::string k = argv[i];
@@ -153,7 +167,13 @@ bool parse_attach(int argc, char** argv, AttachArgs& a) {
         else if (k == "--si-token-file") a.si_token = read_token(val());
         else if (k == "--token-file") a.token = read_token(val());
         else if (k == "--interval") a.interval_ms = std::max(100, std::atoi(val().c_str()));
-        else if (k == "--table-interval") a.table_interval_s = std::max(0.0, std::atof(val().c_str()));
+        else if (k == "--table-interval") {
+            const std::string v = val();
+            if (!parse_table_interval(v, a.table_interval_s)) {
+                std::fprintf(stderr, "--table-interval wants a number of seconds, 0 or more (got \"%s\")\n", v.c_str());
+                return false;
+            }
+        }
         else if (k == "--listen") a.listen = val();
         else if (k == "--no-serve") a.serve = false;
         else if (k == "--cors-origin") a.origins.push_back(val());

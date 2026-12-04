@@ -47,7 +47,9 @@ struct ModelState {
     std::vector<double> last_ratio;        // for change events
     std::size_t change_cursor = 0;         // next tensor the change scan examines
     std::vector<std::uint64_t> fault_reported;  // per tensor: faults total at its last xray.faults.tensors report
+    std::vector<unsigned char> fault_resend;    // per tensor: 1 = report again at the next fault scan (set by a table keyframe)
     std::size_t fault_cursor = 0;          // next tensor the fault-report scan examines
+    std::uint64_t table_main_next = 0;     // main-stream next sequence when the last keyframe began
     bool measured = false;                 // a residency measurement has succeeded
     std::uint64_t table_seq = 0;           // xray.model.tensors keyframes sent for this mapping
     std::uint64_t table_sent_ns = 0;       // clock value when the last keyframe was sent
@@ -63,7 +65,9 @@ struct CollectorOptions {
     std::size_t max_changed_events_per_tick = 16;  // xray.tensors.changed events per model per tick
     std::size_t max_table_tensors_per_event = 32;  // xray.model.tensors chunk size
     std::size_t max_fault_tensors_per_event = 32;  // xray.faults.tensors entries (one event per tick)
-    double table_interval_s = 60.0;                // keyframe period for xray.model.tensors; 0 = once per mapping
+    // Keyframe period for xray.model.tensors; 0 = no timed re-send (the first send and the
+    // hub-ring rule still apply).
+    double table_interval_s = 60.0;
     // Monotonic nanosecond clock for the keyframe interval; empty means mono_ns(). Tests inject one.
     std::function<std::uint64_t()> clock_ns;
 };
@@ -93,7 +97,7 @@ private:
     void charge_faults(const std::vector<HardFault>& faults);
     void emit_model(const ModelState& m, const char* type);
     void emit_samples(std::uint64_t fault_delta);
-    void emit_table(ModelState& m);
+    bool emit_table(ModelState& m);  // true when a keyframe was sent
     void emit_tensor_changes(ModelState& m);
     void emit_tensor_faults(ModelState& m);
     std::uint64_t now_ns() const;

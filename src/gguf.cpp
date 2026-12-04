@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <string>
 
 namespace xray {
 namespace {
@@ -14,6 +15,9 @@ constexpr std::uint64_t kMaxString = 1ull << 20;      // 1 MiB per string
 constexpr std::uint64_t kMaxTensors = 1ull << 20;
 constexpr std::uint64_t kMaxKv = 1ull << 20;
 constexpr std::uint32_t kMaxDims = 8;
+// The GGUF spec says 64; X-ray accepts up to 256 so that a name always fits the
+// Observatory's string limit in the events that carry it.
+constexpr std::uint64_t kMaxTensorName = 256;
 
 class Source {
 public:
@@ -170,7 +174,11 @@ bool parse(Source& s, std::uint64_t file_bytes, GgufModel& m, GgufError& err) {
     for (std::uint64_t i = 0; i < n_tensors; ++i) {
         GgufTensor t;
         std::uint32_t nd = 0;
-        if (!rd_string(s, t.name) || !rd(s, nd) || nd == 0 || nd > kMaxDims) return fail(err, "bad tensor info");
+        if (!rd_string(s, t.name)) return fail(err, "bad tensor info");
+        if (t.name.size() > kMaxTensorName)
+            return fail(err, "tensor name is " + std::to_string(t.name.size()) + " bytes; the limit is " +
+                                 std::to_string(kMaxTensorName) + " bytes");
+        if (!rd(s, nd) || nd == 0 || nd > kMaxDims) return fail(err, "bad tensor info");
         t.dims.resize(nd);
         for (auto& d : t.dims)
             if (!rd(s, d)) return fail(err, "bad tensor info");

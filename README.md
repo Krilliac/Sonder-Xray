@@ -78,7 +78,11 @@ sonder-xray gguf D:\models\qwen2.5-coder-7b-q4_k_m.gguf
 ```
 
 Options: `--interval MS` (default 1000), `--table-interval S` (default 60; how
-often the per-tensor table is re-sent, 0 = once per model mapping),
+often the per-tensor table is re-sent, 0 = no timed re-send, otherwise at least
+1; a table is also re-sent whenever a quarter of the event ring has filled
+since the last one, so a late subscriber always replays a complete table; each
+table is followed by a re-send of the per-tensor hard-fault totals, and no
+`xray.tensors.changed` for that model in the same tick),
 `--listen HOST:PORT`, `--no-serve`,
 `--token-file PATH` (required for a non-loopback `--listen`),
 `--cors-origin ORIGIN` (repeatable; the Observatory dev, preview and Tauri

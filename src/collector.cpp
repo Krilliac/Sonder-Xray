@@ -136,6 +136,7 @@ void Collector::attach_new_models(const std::vector<MappedFile>& views) {
         m.tensors.resize(m.gguf.tensors.size());
         m.last_ratio.assign(m.gguf.tensors.size(), -1.0);
         m.fault_reported.assign(m.gguf.tensors.size(), 0);
+        m.fault_resend.assign(m.gguf.tensors.size(), 0);
         for (const auto& s : si_links_)
             if (!s.file.empty() && s.file == m.file) m.si = s;
         emit_model(m, "xray.model.mapped");
@@ -219,18 +220,30 @@ void Collector::charge_faults(const std::vector<HardFault>& faults) {
 std::uint64_t Collector::now_ns() const { return opts_.clock_ns ? opts_.clock_ns() : mono_ns(); }
 
 // xray.model.tensors: the tensor table with current residency, in chunks, sent
-// after the first measurement of a mapping and again every table_interval_s.
-void Collector::emit_table(ModelState& m) {
-    if (!hub_ || !m.measured) return;
+// after the first measurement of a mapping, again every table_interval_s (0 = no
+// timed re-send), when the clock went backwards, and when a quarter of the hub's
+// main ring has been filled since this model's last keyframe began (so a late
+// subscriber always finds a complete table). A keyframe also resets the change
+// baseline and marks faulted tensors for re-send. Returns true when it sent one.
+bool Collector::emit_table(ModelState& m) {
+    const std::size_t n = m.gguf.tensors.size();
+    if (!hub_ || !m.measured || n == 0) return false;
     const std::uint64_t now = now_ns();
+    const std::uint64_t main_next = hub_->window(Stream::main).next;
     if (m.table_seq > 0) {
-        if (opts_.table_interval_s <= 0) return;
-        if (now < m.table_sent_ns) return;
-        if (static_cast<double>(now - m.table_sent_ns) < opts_.table_interval_s * 1e9) return;
+        bool due = false;
+        if (opts_.table_interval_s > 0) {
+            if (now < m.table_sent_ns) due = true;  // mono_ns() wrapped: treat the interval as elapsed
+            else if (static_cast<double>(now - m.table_sent_ns) >= opts_.table_interval_s * 1e9) due = true;
+        }
+        if (!due && main_next - m.table_main_next >= std::max<std::size_t>(1, hub_->capacity() / 4)) due = true;
+        if (!due) return false;
     }
     ++m.table_seq;
     m.table_sent_ns = now;
-    const std::size_t n = m.gguf.tensors.size();
+    m.table_main_next = main_next;
+    for (std::size_t i = 0; i < n; ++i)
+        if (m.tensors[i].faults > 0) m.fault_resend[i] = 1;
     const std::size_t per = std::max<std::size_t>(1, opts_.max_table_tensors_per_event);
     const std::size_t parts = (n + per - 1) / per;
     for (std::size_t part = 0; part < parts; ++part) {
@@ -245,7 +258,9 @@ void Collector::emit_table(ModelState& m) {
             tj.set("group", t.group);
             tj.set("type", ggml_type_name(t.ggml_type));
             tj.set("bytes", static_cast<unsigned long long>(t.bytes));
-            tj.set("resident_ratio", r4(m.tensors[i].ratio()));
+            const double reported = r4(m.tensors[i].ratio());
+            tj.set("resident_ratio", reported);
+            m.last_ratio[i] = reported;  // the consumer now holds this value: later changes are relative to it
             arr.push(std::move(tj));
         }
         Json a = Json::object();
@@ -258,13 +273,14 @@ void Collector::emit_table(ModelState& m) {
         a.set("tensors", std::move(arr));
         hub_->emit("xray.model.tensors", std::move(a), Stream::main, m.si.model_instance_id);
     }
+    return true;
 }
 
 // xray.tensors.changed: tensors whose residency moved since their last report.
 // The scan resumes after the last tensor reported, so late tensors are not starved.
 void Collector::emit_tensor_changes(ModelState& m) {
     const std::size_t n = m.tensors.size();
-    if (!hub_ || n == 0) return;
+    if (!hub_ || n == 0 || !m.measured) return;  // no baseline from a measurement that never happened
     const std::size_t cap = std::max<std::size_t>(1, opts_.max_changed_per_event);
     std::vector<Json> batches;
     Json cur = Json::array();
@@ -305,28 +321,32 @@ void Collector::emit_tensor_changes(ModelState& m) {
 }
 
 // xray.faults.tensors: cumulative per-tensor fault totals for tensors whose
-// total changed since their last report; one event per tick, resumed fairly.
+// total changed since their last report, or that a table keyframe marked for
+// re-send (total > 0); one event per tick, resumed fairly. hard_faults is the
+// number of faults since the tensor's previous report.
 void Collector::emit_tensor_faults(ModelState& m) {
     const std::size_t n = m.tensors.size();
     if (!hub_ || n == 0) return;
-    if (m.fault_reported.size() != n) m.fault_reported.resize(n, 0);
     const std::size_t cap = std::max<std::size_t>(1, opts_.max_fault_tensors_per_event);
     Json arr = Json::array();
     std::size_t next_start = m.fault_cursor % n;
     for (std::size_t k = 0; k < n; ++k) {
         const std::size_t i = (m.fault_cursor + k) % n;
         const auto& st = m.tensors[i];
-        if (st.faults == m.fault_reported[i]) continue;
+        const bool resend = m.fault_resend[i] != 0 && st.faults > 0;
+        if (st.faults == m.fault_reported[i] && !resend) continue;
         if (arr.items().size() >= cap) {  // the rest report next tick
             next_start = i;
             break;
         }
         Json tj = Json::object();
         tj.set("tensor", m.gguf.tensors[i].name);
+        tj.set("hard_faults", static_cast<unsigned long long>(st.faults - m.fault_reported[i]));
         tj.set("hard_faults_total", static_cast<unsigned long long>(st.faults));
         tj.set("hard_fault_bytes_total", static_cast<unsigned long long>(st.fault_bytes));
         arr.push(std::move(tj));
         m.fault_reported[i] = st.faults;
+        m.fault_resend[i] = 0;
         next_start = (i + 1) % n;
     }
     m.fault_cursor = next_start;
@@ -413,8 +433,9 @@ void Collector::emit_samples(std::uint64_t fault_delta) {
             emit_tensor_faults(m);
         }
 
-        emit_table(m);
-        emit_tensor_changes(m);
+        // Table before changes; a keyframe already carries every current ratio and
+        // resets the change baseline, so that model sends no changes this tick.
+        if (!emit_table(m)) emit_tensor_changes(m);
     }
 
     if (have_counters_) {
