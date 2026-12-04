@@ -147,6 +147,13 @@ void apply_health(const Json& h, SiInfo& info) {
             SiModelLink l;
             if (const Json* f = m.get("file"); f && f->is_string()) l.file = f->str();
             if (const Json* id = m.get("id"); id && id->is_string()) l.model = id->str();
+            // Older servers have no models[].file: a llamacpp model id that is a
+            // .gguf file name (or path) still names the file.
+            if (l.file.empty() && l.model.size() > 5) {
+                std::string tail = l.model.substr(l.model.size() - 5);
+                for (auto& c : tail) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (tail == ".gguf") l.file = path_basename(l.model);
+            }
             if (const Json* mi = m.get("model_instance_id"); mi && mi->is_string()) l.model_instance_id = mi->str();
             if (!l.file.empty()) info.models.push_back(l);
         }

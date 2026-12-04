@@ -281,3 +281,22 @@ TEST("collector: unreadable .gguf views are reported once") {
     CHECK_EQ(n, 1);
     std::remove(path.c_str());
 }
+
+#include "si_link.hpp"
+
+TEST("si link: health process.pid, models[].file and the id fallback") {
+    auto h = Json::parse(R"({"instance_id":"tel-1","process":{"pid":321},"models":[
+        {"id":"qwen-coder","file":"Qwen.gguf","model_instance_id":"mi-9"},
+        {"id":"D:/m/llama-3.gguf","model_instance_id":null},
+        {"id":"mock:tiny","file":null}]})");
+    REQUIRE(h.has_value());
+    SiInfo info;
+    apply_health(*h, info);
+    CHECK_EQ(info.pid, 321u);
+    CHECK_EQ(info.instance_id, std::string("tel-1"));
+    REQUIRE(info.models.size() == 2);
+    CHECK_EQ(info.models[0].file, std::string("Qwen.gguf"));
+    CHECK_EQ(info.models[0].model_instance_id, std::string("mi-9"));
+    CHECK_EQ(info.models[1].file, std::string("llama-3.gguf"));
+    CHECK_EQ(info.models[1].model, std::string("D:/m/llama-3.gguf"));
+}

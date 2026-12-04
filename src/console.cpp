@@ -9,6 +9,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace xray {
@@ -24,7 +26,7 @@ void console_init(ConsoleOptions& o) {
         o.color = false;  // redirected output
     }
 #else
-    (void)o;
+    if (!isatty(STDOUT_FILENO)) o.color = false;  // redirected output: plain frames
 #endif
 }
 

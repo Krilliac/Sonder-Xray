@@ -328,8 +328,11 @@ void HttpServer::handle(std::intptr_t fd) {
     auto error = [&](int code, const std::string& kind, const std::string& msg, const std::string& extra = "") {
         Json e = Json::object();
         Json inner = Json::object();
-        inner.set("type", kind);
+        // OpenAI-style error object, as Sonder-Inference and the fake producer answer.
         inner.set("message", msg);
+        inner.set("type", code == 401 ? "authentication_error" : "invalid_request_error");
+        inner.set("code", kind);
+        inner.set("param", nullptr);
         e.set("error", inner);
         respond(code, "application/json", e.dump(), extra);
     };
