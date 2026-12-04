@@ -135,6 +135,7 @@ void Collector::attach_new_models(const std::vector<MappedFile>& views) {
         m.file = path_basename(v.path);
         m.tensors.resize(m.gguf.tensors.size());
         m.last_ratio.assign(m.gguf.tensors.size(), -1.0);
+        m.fault_reported.assign(m.gguf.tensors.size(), 0);
         for (const auto& s : si_links_)
             if (!s.file.empty() && s.file == m.file) m.si = s;
         emit_model(m, "xray.model.mapped");
@@ -157,6 +158,7 @@ void Collector::measure(ModelState& m) {
     std::string err;
     if (span == 0 || !probe_->query_pages(m.view.base, span, pm, err)) return;
     const std::uint64_t ps = pm.page_size;
+    m.measured = true;
     m.numa_pages.clear();
     m.resident_pages = m.large_pages = m.locked_pages = m.shared_pages = 0;
     m.total_pages = pm.flags.size();
@@ -212,6 +214,128 @@ void Collector::charge_faults(const std::vector<HardFault>& faults) {
         ++st.faults;
         st.fault_bytes += f.bytes;
     }
+}
+
+std::uint64_t Collector::now_ns() const { return opts_.clock_ns ? opts_.clock_ns() : mono_ns(); }
+
+// xray.model.tensors: the tensor table with current residency, in chunks, sent
+// after the first measurement of a mapping and again every table_interval_s.
+void Collector::emit_table(ModelState& m) {
+    if (!hub_ || !m.measured) return;
+    const std::uint64_t now = now_ns();
+    if (m.table_seq > 0) {
+        if (opts_.table_interval_s <= 0) return;
+        if (now < m.table_sent_ns) return;
+        if (static_cast<double>(now - m.table_sent_ns) < opts_.table_interval_s * 1e9) return;
+    }
+    ++m.table_seq;
+    m.table_sent_ns = now;
+    const std::size_t n = m.gguf.tensors.size();
+    const std::size_t per = std::max<std::size_t>(1, opts_.max_table_tensors_per_event);
+    const std::size_t parts = (n + per - 1) / per;
+    for (std::size_t part = 0; part < parts; ++part) {
+        const std::size_t first = part * per;
+        const std::size_t last = std::min(n, first + per);
+        Json arr = Json::array();
+        for (std::size_t i = first; i < last; ++i) {
+            const auto& t = m.gguf.tensors[i];
+            Json tj = Json::object();
+            tj.set("tensor", t.name);
+            tj.set("layer", t.layer);
+            tj.set("group", t.group);
+            tj.set("type", ggml_type_name(t.ggml_type));
+            tj.set("bytes", static_cast<unsigned long long>(t.bytes));
+            tj.set("resident_ratio", r4(m.tensors[i].ratio()));
+            arr.push(std::move(tj));
+        }
+        Json a = Json::object();
+        a.set("model", m.label);
+        a.set("model_file", m.file);
+        a.set("table_seq", static_cast<unsigned long long>(m.table_seq));
+        a.set("part", static_cast<unsigned long long>(part));
+        a.set("parts", static_cast<unsigned long long>(parts));
+        a.set("tensor_count", static_cast<unsigned long long>(n));
+        a.set("tensors", std::move(arr));
+        hub_->emit("xray.model.tensors", std::move(a), Stream::main, m.si.model_instance_id);
+    }
+}
+
+// xray.tensors.changed: tensors whose residency moved since their last report.
+// The scan resumes after the last tensor reported, so late tensors are not starved.
+void Collector::emit_tensor_changes(ModelState& m) {
+    const std::size_t n = m.tensors.size();
+    if (!hub_ || n == 0) return;
+    const std::size_t cap = std::max<std::size_t>(1, opts_.max_changed_per_event);
+    std::vector<Json> batches;
+    Json cur = Json::array();
+    std::size_t next_start = m.change_cursor % n;
+    for (std::size_t k = 0; k < n; ++k) {
+        const std::size_t i = (m.change_cursor + k) % n;
+        const double now = m.tensors[i].ratio();
+        if (m.last_ratio[i] < 0) {  // first measurement: baseline only
+            m.last_ratio[i] = now;
+            continue;
+        }
+        if (std::fabs(now - m.last_ratio[i]) < opts_.change_threshold) continue;
+        if (cur.items().size() >= cap) {
+            batches.push_back(std::move(cur));
+            cur = Json::array();
+        }
+        if (batches.size() >= opts_.max_changed_events_per_tick) {  // the rest report next tick
+            next_start = i;
+            break;
+        }
+        Json c = Json::object();
+        c.set("tensor", m.gguf.tensors[i].name);
+        c.set("from", r4(m.last_ratio[i]));
+        c.set("to", r4(now));
+        cur.push(std::move(c));
+        m.last_ratio[i] = now;  // only advanced when actually reported
+        next_start = (i + 1) % n;
+    }
+    m.change_cursor = next_start;
+    if (!cur.items().empty()) batches.push_back(std::move(cur));
+    for (auto& changes : batches) {
+        Json c = Json::object();
+        c.set("model", m.label);
+        c.set("model_file", m.file);
+        c.set("changes", std::move(changes));
+        hub_->emit("xray.tensors.changed", std::move(c), Stream::main, m.si.model_instance_id);
+    }
+}
+
+// xray.faults.tensors: cumulative per-tensor fault totals for tensors whose
+// total changed since their last report; one event per tick, resumed fairly.
+void Collector::emit_tensor_faults(ModelState& m) {
+    const std::size_t n = m.tensors.size();
+    if (!hub_ || n == 0) return;
+    if (m.fault_reported.size() != n) m.fault_reported.resize(n, 0);
+    const std::size_t cap = std::max<std::size_t>(1, opts_.max_fault_tensors_per_event);
+    Json arr = Json::array();
+    std::size_t next_start = m.fault_cursor % n;
+    for (std::size_t k = 0; k < n; ++k) {
+        const std::size_t i = (m.fault_cursor + k) % n;
+        const auto& st = m.tensors[i];
+        if (st.faults == m.fault_reported[i]) continue;
+        if (arr.items().size() >= cap) {  // the rest report next tick
+            next_start = i;
+            break;
+        }
+        Json tj = Json::object();
+        tj.set("tensor", m.gguf.tensors[i].name);
+        tj.set("hard_faults_total", static_cast<unsigned long long>(st.faults));
+        tj.set("hard_fault_bytes_total", static_cast<unsigned long long>(st.fault_bytes));
+        arr.push(std::move(tj));
+        m.fault_reported[i] = st.faults;
+        next_start = (i + 1) % n;
+    }
+    m.fault_cursor = next_start;
+    if (arr.items().empty()) return;
+    Json a = Json::object();
+    a.set("model", m.label);
+    a.set("model_file", m.file);
+    a.set("tensors", std::move(arr));
+    hub_->emit("xray.faults.tensors", std::move(a), Stream::samples, m.si.model_instance_id);
 }
 
 void Collector::emit_samples(std::uint64_t fault_delta) {
@@ -285,32 +409,12 @@ void Collector::emit_samples(std::uint64_t fault_delta) {
             f.set("groups_total", std::move(gf));
             f.set("tracer_dropped", static_cast<unsigned long long>(tracer_->dropped()));
             hub_->emit("xray.faults.sample", std::move(f), Stream::samples, m.si.model_instance_id);
+
+            emit_tensor_faults(m);
         }
 
-        // Tensors whose residency moved since the last report.
-        Json changes = Json::array();
-        for (std::size_t i = 0; i < m.tensors.size(); ++i) {
-            const double now = m.tensors[i].ratio();
-            if (m.last_ratio[i] < 0) {  // first measurement: baseline only
-                m.last_ratio[i] = now;
-                continue;
-            }
-            if (std::fabs(now - m.last_ratio[i]) < opts_.change_threshold) continue;
-            if (changes.items().size() >= opts_.max_changed_per_event) break;  // the rest report next tick
-            Json c = Json::object();
-            c.set("tensor", m.gguf.tensors[i].name);
-            c.set("from", r4(m.last_ratio[i]));
-            c.set("to", r4(now));
-            changes.push(std::move(c));
-            m.last_ratio[i] = now;
-        }
-        if (!changes.items().empty()) {
-            Json c = Json::object();
-            c.set("model", m.label);
-            c.set("model_file", m.file);
-            c.set("changes", std::move(changes));
-            hub_->emit("xray.tensors.changed", std::move(c), Stream::main, m.si.model_instance_id);
-        }
+        emit_table(m);
+        emit_tensor_changes(m);
     }
 
     if (have_counters_) {

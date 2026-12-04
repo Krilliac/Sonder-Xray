@@ -23,7 +23,7 @@
 #include "telemetry.hpp"
 
 #ifndef XRAY_VERSION
-#define XRAY_VERSION "0.1.0"
+#define XRAY_VERSION "0.2.0"
 #endif
 
 using namespace xray;
@@ -50,6 +50,8 @@ const char* kUsage =
     "\n"
     "Options:\n"
     "  --interval MS           sample period (default 1000, minimum 100)\n"
+    "  --table-interval S      resend the per-tensor table (xray.model.tensors) every S seconds\n"
+    "                          (default 60; 0 = once per model mapping)\n"
     "  --listen HOST:PORT      producer address (default 127.0.0.1:11439)\n"
     "  --no-serve              do not serve telemetry\n"
     "  --token-file PATH       require this bearer token on every request\n"
@@ -130,6 +132,7 @@ struct AttachArgs {
     std::string listen = "127.0.0.1:11439";
     bool serve = true, hard_faults = false, once = false, quiet = false, ascii = false;
     double duration_s = 0;
+    double table_interval_s = 60.0;
     std::vector<std::string> origins;
 };
 
@@ -150,6 +153,7 @@ bool parse_attach(int argc, char** argv, AttachArgs& a) {
         else if (k == "--si-token-file") a.si_token = read_token(val());
         else if (k == "--token-file") a.token = read_token(val());
         else if (k == "--interval") a.interval_ms = std::max(100, std::atoi(val().c_str()));
+        else if (k == "--table-interval") a.table_interval_s = std::max(0.0, std::atof(val().c_str()));
         else if (k == "--listen") a.listen = val();
         else if (k == "--no-serve") a.serve = false;
         else if (k == "--cors-origin") a.origins.push_back(val());
@@ -216,7 +220,9 @@ int cmd_attach(int argc, char** argv) {
     }
 
     TelemetryHub hub(make_identity(XRAY_VERSION), 8192);
-    Collector collector(std::move(probe), &hub);
+    CollectorOptions copts;
+    copts.table_interval_s = a.table_interval_s;
+    Collector collector(std::move(probe), &hub, copts);
     if (!si.models.empty() || !si.instance_id.empty()) collector.set_si_links(si.models, si.instance_id);
     if (a.hard_faults) {
         auto tracer = start_fault_tracer(pid, err);

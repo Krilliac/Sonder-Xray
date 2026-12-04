@@ -77,7 +77,9 @@ sonder-xray attach --pid 12345 --once
 sonder-xray gguf D:\models\qwen2.5-coder-7b-q4_k_m.gguf
 ```
 
-Options: `--interval MS` (default 1000), `--listen HOST:PORT`, `--no-serve`,
+Options: `--interval MS` (default 1000), `--table-interval S` (default 60; how
+often the per-tensor table is re-sent, 0 = once per model mapping),
+`--listen HOST:PORT`, `--no-serve`,
 `--token-file PATH` (required for a non-loopback `--listen`),
 `--cors-origin ORIGIN` (repeatable; the Observatory dev, preview and Tauri
 origins are allowed by default), `--si-token-file PATH`, `--duration S`,
