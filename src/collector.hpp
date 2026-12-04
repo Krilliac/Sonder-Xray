@@ -47,9 +47,10 @@ struct ModelState {
     std::vector<double> last_ratio;        // for change events
     std::size_t change_cursor = 0;         // next tensor the change scan examines
     std::vector<std::uint64_t> fault_reported;  // per tensor: faults total at its last xray.faults.tensors report
-    std::vector<unsigned char> fault_resend;    // per tensor: 1 = report again at the next fault scan (set by a table keyframe)
     std::size_t fault_cursor = 0;          // next tensor the fault-report scan examines
-    std::uint64_t table_main_next = 0;     // main-stream next sequence when the last keyframe began
+    // Count of non-table main-stream events (main next sequence minus table parts emitted)
+    // when this model's last keyframe began; the ring rule measures from here.
+    std::uint64_t table_mark = 0;
     bool measured = false;                 // a residency measurement has succeeded
     std::uint64_t table_seq = 0;           // xray.model.tensors keyframes sent for this mapping
     std::uint64_t table_sent_ns = 0;       // clock value when the last keyframe was sent
@@ -63,8 +64,11 @@ struct CollectorOptions {
     double change_threshold = 0.05;           // xray.tensors.changed when a tensor moves this much
     std::size_t max_changed_per_event = 32;
     std::size_t max_changed_events_per_tick = 16;  // xray.tensors.changed events per model per tick
-    std::size_t max_table_tensors_per_event = 32;  // xray.model.tensors chunk size
-    std::size_t max_fault_tensors_per_event = 32;  // xray.faults.tensors entries (one event per tick)
+    // xray.model.tensors chunk size: 24 rows x 9 nodes + 8 = 224 attribute nodes with the
+    // fault fields, under the consumer's 256.
+    std::size_t max_table_tensors_per_event = 24;
+    std::size_t max_fault_tensors_per_event = 32;  // xray.faults.tensors entries per event
+    std::size_t max_fault_events_per_tick = 16;    // xray.faults.tensors events per model per tick
     // Keyframe period for xray.model.tensors; 0 = no timed re-send (the first send and the
     // hub-ring rule still apply).
     double table_interval_s = 60.0;
@@ -116,6 +120,7 @@ private:
     GpuSample gpu_;
     bool exited_ = false;
     std::uint64_t ticks_ = 0;
+    std::uint64_t table_parts_ = 0;  // xray.model.tensors parts emitted (all models); the ring rule excludes them
     std::map<std::string, std::string> rejected_;  // path -> reason, reported once
 };
 

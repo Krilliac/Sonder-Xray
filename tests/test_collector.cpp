@@ -1,5 +1,9 @@
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <optional>
 
 #include "check.hpp"
 #include "collector.hpp"
@@ -86,7 +90,8 @@ class FakeProbe final : public Probe {
 public:
     ProcessInfo pi;
     std::vector<MappedFile> views;
-    std::vector<std::uint8_t> flags;  // per page of views[0]
+    std::vector<std::uint8_t> flags;  // per page of views[0] (and of any view without view_flags)
+    std::map<std::uint64_t, std::vector<std::uint8_t>> view_flags;  // per page, by view base
     bool live = true;
     std::uint64_t faults = 0;
     bool fail_query = false;  // make query_pages fail
@@ -107,7 +112,9 @@ public:
         pm.page_size = 4096;
         pm.flags.assign((bytes + 4095) / 4096, 0);
         pm.node.assign(pm.flags.size(), 0);
-        for (std::size_t i = 0; i < pm.flags.size() && i < flags.size(); ++i) pm.flags[i] = flags[i];
+        const auto own = view_flags.find(base);
+        const std::vector<std::uint8_t>& src = own != view_flags.end() ? own->second : flags;
+        for (std::size_t i = 0; i < pm.flags.size() && i < src.size(); ++i) pm.flags[i] = src[i];
         return true;
     }
     bool counters(ProcessCounters& c) override {
@@ -311,14 +318,34 @@ TEST("si link: health process.pid, models[].file and the id fallback") {
 namespace {
 
 constexpr std::uint64_t kViewBase = 0x7f0000000000ull;
+constexpr std::uint64_t kViewBaseB = 0x7f0100000000ull;  // the second model's view (h1)
 
 // One page (4096 bytes, F32 x 1024) per tensor, so residency is 0 or 1 per tensor.
-std::vector<testgguf::T> page_tensors(std::size_t n) {
+// `tag` goes into every name so that two files can have different tensor names.
+std::vector<testgguf::T> page_tensors(std::size_t n, const std::string& tag = "") {
     std::vector<testgguf::T> ts;
     for (std::size_t i = 0; i < n; ++i)
-        ts.push_back({"blk." + std::to_string(i / 2) + (i % 2 ? ".ffn_up.weight" : ".attn_q.weight"), {1024}, 0, 4096});
+        ts.push_back({"blk." + std::to_string(i / 2) + (i % 2 ? ".ffn_up" : ".attn_q") + tag + ".weight", {1024}, 0, 4096});
     return ts;
 }
+
+// A page_tensors GGUF file on disk, removed again on destruction.
+struct TestFile {
+    std::string path;
+    std::vector<unsigned char> data;
+    GgufModel model;
+    TestFile(const std::string& p, std::size_t n, const std::string& tag) : path(p) {
+        data = testgguf::build(page_tensors(n, tag), 4096);
+        if (!testgguf::write(path, data)) throw check::Abort("cannot write test gguf");
+        GgufError err;
+        auto g = parse_gguf(data.data(), data.size(), data.size(), err);
+        if (!g) throw check::Abort("cannot parse test gguf");
+        model = std::move(*g);
+    }
+    TestFile(const TestFile&) = delete;
+    TestFile& operator=(const TestFile&) = delete;
+    ~TestFile() { std::remove(path.c_str()); }
+};
 
 // A collector over a fake probe with a scripted clock. Not movable: the clock
 // lambda captures `this`.
@@ -332,6 +359,7 @@ struct Rig {
     TelemetryHub hub;
     Cursor cur;
     std::unique_ptr<Collector> c;
+    std::unique_ptr<TestFile> b;  // optional second model at kViewBaseB (add_second)
 
     Rig(const std::string& p, std::size_t n, CollectorOptions opts, bool tracer, std::size_t hub_capacity = 8192)
         : path(p), hub(make_identity("test"), hub_capacity), cur(hub.subscribe("", false)) {
@@ -365,6 +393,28 @@ struct Rig {
     }
     void fault(std::size_t i, std::uint32_t bytes) {
         ft->next.push_back({kViewBase + model.tensors[i].file_offset + 10, bytes});
+    }
+
+    // h1: a second model (its own file, view and page flags) mapped from the next tick on.
+    void add_second(const std::string& p, std::size_t n) {
+        b = std::make_unique<TestFile>(p, n, "_b");
+        fp->view_flags[kViewBaseB].assign((b->data.size() + 4095) / 4096, 0);
+        map_second();
+    }
+    void map_second() { fp->views.push_back({b->path, kViewBaseB, b->data.size(), 0}); }
+    void unmap_second() {
+        for (auto it = fp->views.begin(); it != fp->views.end(); ++it)
+            if (it->base == kViewBaseB) {
+                fp->views.erase(it);
+                return;
+            }
+    }
+    void set_resident_b(std::size_t i, bool on) {
+        const std::size_t page = static_cast<std::size_t>(b->model.tensors[i].file_offset / 4096);
+        fp->view_flags[kViewBaseB][page] = static_cast<std::uint8_t>(on ? kResident : 0);
+    }
+    void fault_b(std::size_t i, std::uint32_t bytes) {
+        ft->next.push_back({kViewBaseB + b->model.tensors[i].file_offset + 10, bytes});
     }
     void advance_s(std::uint64_t s) { now += s * 1000000000ull; }
     std::vector<Json> tick() {
@@ -464,7 +514,7 @@ TEST("collector: xray.model.tensors chunks the table in file order") {
     r.set_resident(3, true);
     const auto evs = r.tick();
     const auto tabs = collect(evs, "xray.model.tensors");
-    REQUIRE(tabs.size() == 3);  // ceil(70 / 32)
+    REQUIRE(tabs.size() == 3);  // ceil(70 / 24)
     std::size_t idx = 0;
     for (std::size_t p = 0; p < tabs.size(); ++p) {
         const Json* a = tabs[p]->get("attributes");
@@ -475,7 +525,7 @@ TEST("collector: xray.model.tensors chunks the table in file order") {
         CHECK_EQ(a->get("model_file")->str(), std::string("xray_table_chunk.gguf"));
         CHECK_EQ(a->get("model")->str(), std::string("xray_table_chunk"));
         const auto& ts = a->get("tensors")->items();
-        CHECK(ts.size() <= 32);
+        CHECK_EQ(ts.size(), static_cast<std::size_t>(p < 2 ? 24 : 22));
         for (const auto& t : ts) {
             REQUIRE(idx < r.model.tensors.size());
             const auto& g = r.model.tensors[idx];
@@ -495,14 +545,22 @@ TEST("collector: xray.model.tensors chunks the table in file order") {
     CHECK(find(evs, "xray.faults.tensors") == nullptr);  // no tracer, no fault event
 }
 
-TEST("collector: a full 32-tensor chunk stays within 256 attribute nodes") {
-    Rig r("xray_table_nodes.gguf", 32, CollectorOptions{}, false);
+TEST("collector: a full 24-tensor chunk is 176 attribute nodes, 224 with the fault fields") {
+    {
+        Rig r("xray_table_nodes.gguf", 24, CollectorOptions{}, false);
+        const auto evs = r.tick();
+        const auto tabs = collect(evs, "xray.model.tensors");
+        REQUIRE(tabs.size() == 1);
+        CHECK_EQ(tabs[0]->get("attributes")->get("tensors")->items().size(), static_cast<std::size_t>(24));
+        CHECK_EQ(node_count(*tabs[0]->get("attributes")), static_cast<std::size_t>(176));  // 8 + 24 * 7
+    }
+    Rig r("xray_table_nodes_f.gguf", 24, CollectorOptions{}, true);
     const auto evs = r.tick();
     const auto tabs = collect(evs, "xray.model.tensors");
     REQUIRE(tabs.size() == 1);
-    CHECK_EQ(tabs[0]->get("attributes")->get("tensors")->items().size(), static_cast<std::size_t>(32));
-    CHECK(node_count(*tabs[0]->get("attributes")) <= 256);
-    CHECK(node_count(*tabs[0]->get("attributes")) > 200);  // the counter is really counting
+    CHECK_EQ(tabs[0]->get("attributes")->get("tensors")->items().size(), static_cast<std::size_t>(24));
+    CHECK_EQ(node_count(*tabs[0]->get("attributes")), static_cast<std::size_t>(224));  // 8 + 24 * 9
+    CHECK_EQ(check_budget(evs), 1u);
 }
 
 TEST("collector: table keyframe is re-sent after the interval, not before") {
@@ -640,7 +698,7 @@ TEST("collector: xray.faults.tensors reports cumulative totals of changed tensor
     evs = r.tick();
     auto ft = collect(evs, "xray.faults.tensors");
     REQUIRE(ft.size() == 1);
-    CHECK_EQ(ft[0]->get("producer")->get("stream")->str(), std::string("samples"));
+    CHECK(ft[0]->get("producer")->get("stream") == nullptr);  // main stream
     CHECK_EQ(ft[0]->get("attributes")->get("model_file")->str(), std::string("xray_faults_tensors.gguf"));
     const auto& e0 = ft[0]->get("attributes")->get("tensors")->items();
     REQUIRE(e0.size() == 2);
@@ -668,20 +726,16 @@ TEST("collector: xray.faults.tensors reports cumulative totals of changed tensor
     CHECK_EQ(e1[0].get("hard_fault_bytes_total")->as_int(), 12288LL);
     note(*ft[0]);
 
-    // 40 tensors fault at once: 32 now, the other 8 next tick, one event each tick.
+    // 40 tensors fault at once: two events in the same tick, 32 then 8.
     for (std::size_t i = 10; i < 50; ++i) r.fault(i, 4096);
     evs = r.tick();
     ft = collect(evs, "xray.faults.tensors");
-    REQUIRE(ft.size() == 1);
+    REQUIRE(ft.size() == 2);
     CHECK(indices_in(r, *ft[0], "tensors") == iota_range(10, 42));
-    CHECK_EQ(check_budget(evs), 1u);
+    CHECK(indices_in(r, *ft[1], "tensors") == iota_range(42, 50));
+    CHECK_EQ(check_budget(evs), 2u);
     note(*ft[0]);
-
-    evs = r.tick();
-    ft = collect(evs, "xray.faults.tensors");
-    REQUIRE(ft.size() == 1);
-    CHECK(indices_in(r, *ft[0], "tensors") == iota_range(42, 50));
-    note(*ft[0]);
+    note(*ft[1]);
 
     CHECK(none(r.tick(), "xray.faults.tensors"));
 
@@ -726,13 +780,22 @@ std::vector<std::size_t> concat(std::vector<std::size_t> a, const std::vector<st
 
 bool is_main_stream(const Json& e) { return e.get("producer")->get("stream") == nullptr; }
 
-// True when the last `cap` events of `main_events` hold every part of some table_seq.
-bool has_complete_table(const std::vector<Json>& main_events, std::size_t cap) {
+bool is_table(const Json& e) { return e.get("event_type")->str() == "xray.model.tensors"; }
+
+bool of_model(const Json& e, const std::string& model) {
+    const Json* a = e.get("attributes");
+    const Json* m = a ? a->get("model") : nullptr;
+    return m && m->str() == model;
+}
+
+// True when the last `cap` events of `main_events` hold every part of some table_seq (of
+// `model`, when one is given).
+bool has_complete_table(const std::vector<Json>& main_events, std::size_t cap, const std::string& model = "") {
     const std::size_t start = main_events.size() > cap ? main_events.size() - cap : 0;
     std::map<long long, std::pair<long long, long long>> seen;  // table_seq -> (parts seen, parts expected)
     for (std::size_t i = start; i < main_events.size(); ++i) {
         const Json& e = main_events[i];
-        if (e.get("event_type")->str() != "xray.model.tensors") continue;
+        if (!is_table(e) || (!model.empty() && !of_model(e, model))) continue;
         auto& s = seen[e.get("attributes")->get("table_seq")->as_int()];
         ++s.first;
         s.second = e.get("attributes")->get("parts")->as_int();
@@ -742,17 +805,113 @@ bool has_complete_table(const std::vector<Json>& main_events, std::size_t cap) {
     return false;
 }
 
+// What a subscriber that connects now is replayed from the main stream, in order.
+std::vector<Json> replay_main(TelemetryHub& hub) {
+    Cursor c = hub.subscribe("", false);
+    std::vector<Json> out;
+    for (;;) {
+        const auto batch = hub.next(c, 0);
+        if (batch.events.empty()) break;
+        for (const auto& e : batch.events)
+            if (e.stream == Stream::main) out.push_back(*Json::parse(e.line));
+    }
+    return out;
+}
+
+// Per-tensor state a consumer holds for one model, in table row (file) order.
+struct Rebuilt {
+    std::vector<std::string> names;
+    std::vector<double> ratio;
+    std::vector<std::optional<long long>> total, bytes;  // nullopt: the rows carried no fault fields
+};
+
+// h2: the consumer rule applied to a contiguous run of main-stream events. Resets on
+// xray.model.mapped / unmapped of the model and on a gap in the main sequence. A table is
+// complete when every part of one table_seq is present and the rows add up to tensor_count;
+// it then becomes the base and everything before it is dropped. After the base: ratio =
+// `to` of later changes, totals = max(row, later xray.faults.tensors entries). No complete
+// table: no result.
+std::optional<Rebuilt> rebuild(const std::vector<Json>& main_events, const std::string& model) {
+    std::optional<Rebuilt> base;
+    std::map<std::string, std::size_t> index;
+    std::map<long long, std::map<long long, const Json*>> parts_by_seq;  // only used inside this call
+    std::optional<long long> prev_seq;
+    auto reset = [&] {
+        base.reset();
+        index.clear();
+        parts_by_seq.clear();
+    };
+    for (const auto& e : main_events) {
+        const long long seq = e.get("sequence")->as_int();
+        if (prev_seq && seq != *prev_seq + 1) reset();  // a gap in the main stream
+        prev_seq = seq;
+        if (!of_model(e, model)) continue;
+        const std::string type = e.get("event_type")->str();
+        const Json* a = e.get("attributes");
+        if (type == "xray.model.mapped" || type == "xray.model.unmapped") {
+            reset();
+        } else if (type == "xray.model.tensors") {
+            const long long ts = a->get("table_seq")->as_int();
+            auto& parts = parts_by_seq[ts];
+            parts[a->get("part")->as_int()] = &e;
+            if (static_cast<long long>(parts.size()) != a->get("parts")->as_int()) continue;
+            long long rows = 0;
+            for (const auto& kv : parts) rows += static_cast<long long>(kv.second->get("attributes")->get("tensors")->items().size());
+            if (rows != a->get("tensor_count")->as_int()) continue;
+            Rebuilt r;
+            for (const auto& kv : parts)
+                for (const auto& row : kv.second->get("attributes")->get("tensors")->items()) {
+                    r.names.push_back(row.get("tensor")->str());
+                    r.ratio.push_back(row.get("resident_ratio")->as_double());
+                    const Json* t = row.get("hard_faults_total");
+                    const Json* b = row.get("hard_fault_bytes_total");
+                    r.total.push_back(t ? std::optional<long long>(t->as_int()) : std::nullopt);
+                    r.bytes.push_back(b ? std::optional<long long>(b->as_int()) : std::nullopt);
+                }
+            index.clear();
+            for (std::size_t i = 0; i < r.names.size(); ++i) index[r.names[i]] = i;
+            base = std::move(r);
+            parts_by_seq.erase(ts);
+        } else if (base && type == "xray.tensors.changed") {
+            for (const auto& c : a->get("changes")->items()) {
+                const auto it = index.find(c.get("tensor")->str());
+                if (it != index.end()) base->ratio[it->second] = c.get("to")->as_double();
+            }
+        } else if (base && type == "xray.faults.tensors") {
+            for (const auto& f : a->get("tensors")->items()) {
+                const auto it = index.find(f.get("tensor")->str());
+                if (it == index.end()) continue;
+                auto& t = base->total[it->second];
+                auto& b = base->bytes[it->second];
+                if (t) t = std::max(*t, f.get("hard_faults_total")->as_int());
+                if (b) b = std::max(*b, f.get("hard_fault_bytes_total")->as_int());
+            }
+        }
+    }
+    return base;
+}
+
+// Main events of one tick's batch, in order.
+std::vector<Json> main_only(const std::vector<Json>& evs) {
+    std::vector<Json> out;
+    for (const auto& e : evs)
+        if (is_main_stream(e)) out.push_back(e);
+    return out;
+}
+
 // Drives a 40-tensor model (2 table parts) on a 256-event hub with flapping residency until three
 // keyframes have been sent, with no clock movement. Mutations killed: no ring rule, ring rule off
-// when the interval is 0, a threshold other than capacity / 4, a table that falls out of the ring.
+// when the interval is 0, a threshold other than capacity / 4, a table that falls out of the ring,
+// table parts counted toward the rule.
 void run_ring_rule(const char* file, double interval) {
     constexpr std::size_t kCap = 256;
     CollectorOptions opts;
     opts.table_interval_s = interval;
     Rig r(file, 40, opts, false, kCap);
     std::vector<Json> main_events;
-    std::vector<std::size_t> starts;  // index in main_events of each keyframe's first part
+    std::vector<std::size_t> starts;  // non-table main events emitted before each keyframe's first part
     std::vector<long long> seqs;
+    std::size_t non_table = 0;
     bool resident = false;
     for (int t = 0; t < 400 && starts.size() < 3; ++t) {
         if (t > 0) {
@@ -763,9 +922,13 @@ void run_ring_rule(const char* file, double interval) {
         check_budget(evs);  // node, array and string limits of every new event
         for (const auto& e : evs) {
             if (!is_main_stream(e)) continue;
-            if (e.get("event_type")->str() == "xray.model.tensors" && e.get("attributes")->get("part")->as_int() == 0) {
-                starts.push_back(main_events.size());
-                seqs.push_back(e.get("attributes")->get("table_seq")->as_int());
+            if (is_table(e)) {
+                if (e.get("attributes")->get("part")->as_int() == 0) {
+                    starts.push_back(non_table);
+                    seqs.push_back(e.get("attributes")->get("table_seq")->as_int());
+                }
+            } else {
+                ++non_table;
             }
             main_events.push_back(e);
         }
@@ -774,7 +937,7 @@ void run_ring_rule(const char* file, double interval) {
     REQUIRE(starts.size() == 3);
     CHECK((seqs == std::vector<long long>{1, 2, 3}));
     for (std::size_t k = 1; k < starts.size(); ++k) {
-        const std::size_t gap = starts[k] - starts[k - 1];  // main events from one keyframe's start to the next's
+        const std::size_t gap = starts[k] - starts[k - 1];  // non-table main events between keyframe starts
         CHECK(gap >= kCap / 4);
         CHECK(gap <= kCap / 4 + 2);  // a tick adds at most 2 changed events
     }
@@ -782,8 +945,8 @@ void run_ring_rule(const char* file, double interval) {
 
 }  // namespace
 
-TEST("collector: faulted tensors are re-sent after a table keyframe, never ones with total 0") {
-    Rig r("xray_fault_resend.gguf", 8, CollectorOptions{}, true);
+TEST("collector: fault totals are never re-sent, not after a keyframe either (C6)") {
+    Rig r("xray_fault_noresend.gguf", 8, CollectorOptions{}, true);
     r.tick();
     r.fault(3, 4096);
     r.fault(3, 4096);
@@ -795,28 +958,12 @@ TEST("collector: faulted tensors are re-sent after a table keyframe, never ones 
     CHECK_EQ(fe[0].total, 2LL);
     CHECK_EQ(fe[0].bytes, 8192LL);
 
-    // The keyframe tick scans faults before the table, so the re-send lands on the tick after it.
-    r.advance_s(60);
+    r.advance_s(60);  // keyframe: its rows carry the totals, so nothing is re-sent
     evs = r.tick();
     CHECK((table_seqs(evs) == std::vector<long long>{2}));
-    CHECK(fault_entries(r, evs).empty());
-    evs = r.tick();
-    fe = fault_entries(r, evs);
-    REQUIRE(fe.size() == 1);  // tensors with total 0 are not sent
-    CHECK_EQ(fe[0].idx, static_cast<std::size_t>(3));
-    CHECK_EQ(fe[0].hard_faults, 0LL);
-    CHECK_EQ(fe[0].total, 2LL);
-    CHECK_EQ(fe[0].bytes, 8192LL);
-    CHECK_EQ(check_budget(evs), 1u);
-
-    CHECK(fault_entries(r, r.tick()).empty());  // the mark is cleared once sent
-
-    r.advance_s(60);  // the next keyframe marks it again
-    r.tick();
-    fe = fault_entries(r, r.tick());
-    REQUIRE(fe.size() == 1);
-    CHECK_EQ(fe[0].hard_faults, 0LL);
-    CHECK_EQ(fe[0].total, 2LL);
+    CHECK(none(evs, "xray.faults.tensors"));
+    CHECK(none(r.tick(), "xray.faults.tensors"));
+    CHECK(none(r.tick(), "xray.faults.tensors"));
 }
 
 TEST("collector: hard_faults is the delta since the tensor's previous report") {
@@ -837,7 +984,9 @@ TEST("collector: hard_faults is the delta since the tensor's previous report") {
 }
 
 TEST("collector: fault rotation resumes after the last tensor reported, re-faulted heads wait") {
-    Rig r("xray_fault_rotation.gguf", 70, CollectorOptions{}, true);
+    CollectorOptions opts;
+    opts.max_fault_events_per_tick = 1;  // 32 entries per tick, so the rotation shows
+    Rig r("xray_fault_rotation.gguf", 70, opts, true);
     r.tick();
     for (std::size_t i = 10; i < 50; ++i) r.fault(i, 4096);
     auto evs = r.tick();
@@ -861,7 +1010,7 @@ TEST("collector: fault rotation resumes after the last tensor reported, re-fault
     CHECK(fault_entries(r, r.tick()).empty());
 }
 
-TEST("collector: fault totals restart at 0 when a model is mapped again") {
+TEST("collector: fault totals restart at 0 when a model is mapped again (C14)") {
     Rig r("xray_fault_remap.gguf", 8, CollectorOptions{}, true);
     r.tick();
     r.fault(1, 4096);
@@ -875,9 +1024,24 @@ TEST("collector: fault totals restart at 0 when a model is mapped again") {
     CHECK(find(evs, "xray.model.unmapped") != nullptr);
     r.fp->views.push_back({r.path, kViewBase, r.data.size(), 0});
     evs = r.tick();
-    CHECK(find(evs, "xray.model.mapped") != nullptr);
     CHECK((table_seqs(evs) == std::vector<long long>{1}));
     CHECK(fault_entries(r, evs).empty());  // nothing from the old mapping is re-sent
+    std::size_t mapped_at = evs.size(), table_at = evs.size();
+    for (std::size_t k = 0; k < evs.size(); ++k) {
+        const std::string type = evs[k].get("event_type")->str();
+        if (type == "xray.model.mapped" && mapped_at == evs.size()) mapped_at = k;
+        if (type == "xray.model.tensors" && table_at == evs.size()) table_at = k;
+    }
+    REQUIRE(mapped_at < evs.size());
+    REQUIRE(table_at < evs.size());
+    CHECK(mapped_at < table_at);
+    const auto tabs = collect(evs, "xray.model.tensors");
+    REQUIRE(tabs.size() == 1);
+    for (const auto& row : tabs[0]->get("attributes")->get("tensors")->items()) {
+        REQUIRE(row.get("hard_faults_total") != nullptr);
+        CHECK_EQ(row.get("hard_faults_total")->as_int(), 0LL);
+        CHECK_EQ(row.get("hard_fault_bytes_total")->as_int(), 0LL);
+    }
 
     r.fault(1, 4096);
     fe = fault_entries(r, r.tick());
@@ -885,13 +1049,6 @@ TEST("collector: fault totals restart at 0 when a model is mapped again") {
     CHECK_EQ(fe[0].hard_faults, 1LL);
     CHECK_EQ(fe[0].total, 1LL);  // not 3
     CHECK_EQ(fe[0].bytes, 4096LL);
-
-    r.advance_s(60);  // the re-send after the new mapping's keyframe carries the new total
-    r.tick();
-    fe = fault_entries(r, r.tick());
-    REQUIRE(fe.size() == 1);
-    CHECK_EQ(fe[0].hard_faults, 0LL);
-    CHECK_EQ(fe[0].total, 1LL);
 }
 
 TEST("collector: keyframes continue when the clock goes backwards") {
@@ -907,7 +1064,7 @@ TEST("collector: keyframes continue when the clock goes backwards") {
     CHECK((table_seqs(r.tick()) == std::vector<long long>{4}));
 }
 
-TEST("collector: ring rule sends a new table after capacity/4 main events, with a long interval") {
+TEST("collector: ring rule sends a new table after capacity/4 non-table main events, with a long interval") {
     run_ring_rule("xray_ring_long.gguf", 1e12);
 }
 
@@ -929,7 +1086,7 @@ TEST("collector: a keyframe tick sends the table first, no changed event, and re
     CHECK_EQ(tabs[0]->get("attributes")->get("part")->as_int(), 0LL);
     CHECK_EQ(tabs[1]->get("attributes")->get("part")->as_int(), 1LL);
     CHECK(tabs[0]->get("attributes")->get("tensors")->items()[5].get("resident_ratio")->as_double() > 0.99);
-    CHECK(tabs[1]->get("attributes")->get("tensors")->items()[3].get("resident_ratio")->as_double() > 0.99);  // tensor 35
+    CHECK(tabs[1]->get("attributes")->get("tensors")->items()[11].get("resident_ratio")->as_double() > 0.99);  // tensor 35 = 24 + 11
     CHECK_EQ(check_budget(evs), 2u);
 
     // Next tick: only tensor 5 moved since the keyframe, and `from` is the keyframe's value.
@@ -986,4 +1143,463 @@ TEST("collector: a model with zero tensors sends no table and does not advance t
     const auto models = r.c->models();
     REQUIRE(models.size() == 1);
     CHECK_EQ(models[0].table_seq, static_cast<std::uint64_t>(0));
+}
+
+// ---- Fault totals in table rows, main-stream fault deltas, ring rule per model ----
+
+namespace {
+
+// Index in evs of the first event of `type`, or evs.size().
+std::size_t first_index(const std::vector<Json>& evs, const std::string& type) {
+    for (std::size_t k = 0; k < evs.size(); ++k)
+        if (evs[k].get("event_type")->str() == type) return k;
+    return evs.size();
+}
+
+const ModelState* model_by_label(const std::vector<ModelState>& ms, const std::string& label) {
+    for (const auto& m : ms)
+        if (m.label == label) return &m;
+    return nullptr;
+}
+
+// Non-table main events counted before each keyframe start (part 0) of `model`, over a
+// run of main events.
+std::vector<std::size_t> keyframe_marks(const std::vector<Json>& main_events, const std::string& model) {
+    std::vector<std::size_t> out;
+    std::size_t non_table = 0;
+    for (const auto& e : main_events) {
+        if (!is_table(e)) {
+            ++non_table;
+            continue;
+        }
+        if (of_model(e, model) && e.get("attributes")->get("part")->as_int() == 0) out.push_back(non_table);
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST("collector: table rows carry fault totals while tracing, explicit zeros included (C1)") {
+    Rig r("xray_rows_faults.gguf", 8, CollectorOptions{}, true);
+    r.tick();
+    r.fault(3, 4096);
+    r.fault(3, 4096);
+    r.tick();
+    r.advance_s(60);
+    const auto evs = r.tick();
+    const auto tabs = collect(evs, "xray.model.tensors");
+    REQUIRE(tabs.size() == 1);
+    const auto& rows = tabs[0]->get("attributes")->get("tensors")->items();
+    REQUIRE(rows.size() == 8);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const Json* total = rows[i].get("hard_faults_total");
+        const Json* bytes = rows[i].get("hard_fault_bytes_total");
+        REQUIRE(total != nullptr);
+        REQUIRE(bytes != nullptr);
+        CHECK_EQ(total->as_int(), i == 3 ? 2LL : 0LL);
+        CHECK_EQ(bytes->as_int(), i == 3 ? 8192LL : 0LL);
+    }
+    CHECK_EQ(check_budget(evs), 1u);
+}
+
+TEST("collector: table rows read the live totals, not what was reported (C2)") {
+    CollectorOptions opts;
+    opts.max_fault_events_per_tick = 1;
+    Rig r("xray_rows_live.gguf", 70, opts, true);
+    r.tick();
+    for (std::size_t i = 0; i < 70; ++i) r.fault(i, 4096);
+    r.advance_s(60);
+    auto evs = r.tick();  // keyframe tick: only 32 of the 70 are reported as deltas
+    CHECK(fault_indices(r, evs) == iota_range(0, 32));
+    const auto tabs = collect(evs, "xray.model.tensors");
+    REQUIRE(tabs.size() == 3);
+    std::size_t rows_seen = 0;
+    for (const Json* t : tabs)
+        for (const auto& row : t->get("attributes")->get("tensors")->items()) {
+            REQUIRE(row.get("hard_faults_total") != nullptr);
+            CHECK_EQ(row.get("hard_faults_total")->as_int(), 1LL);
+            CHECK_EQ(row.get("hard_fault_bytes_total")->as_int(), 4096LL);
+            ++rows_seen;
+        }
+    CHECK_EQ(rows_seen, static_cast<std::size_t>(70));
+    evs = r.tick();
+    CHECK(fault_indices(r, evs) == iota_range(32, 64));
+    evs = r.tick();
+    CHECK(fault_indices(r, evs) == iota_range(64, 70));
+}
+
+TEST("collector: without a tracer table rows have only the six base fields (C3)") {
+    auto check_rows = [](const std::vector<Json>& evs) {
+        const auto tabs = collect(evs, "xray.model.tensors");
+        REQUIRE(tabs.size() == 1);
+        for (const auto& row : tabs[0]->get("attributes")->get("tensors")->items()) {
+            CHECK_EQ(row.members().size(), static_cast<std::size_t>(6));
+            CHECK(row.get("hard_faults_total") == nullptr);
+            CHECK(row.get("hard_fault_bytes_total") == nullptr);
+        }
+        CHECK(none(evs, "xray.faults.tensors"));
+    };
+    {
+        Rig r("xray_rows_off.gguf", 8, CollectorOptions{}, false);
+        check_rows(r.tick());
+    }
+    Rig r("xray_rows_unavail.gguf", 8, CollectorOptions{}, false);
+    r.c->set_fault_tracer(nullptr, "unavailable: test");
+    const auto evs = r.tick();
+    const Json* status = find(evs, "xray.fault_tracing");
+    REQUIRE(status != nullptr);
+    CHECK_EQ(status->get("attributes")->get("hard_fault_tracing")->str(), std::string("unavailable: test"));
+    check_rows(evs);
+}
+
+TEST("collector: 49 tensors chunk as 24, 24, 1; a full part is 224 nodes traced, 176 not (C4)") {
+    {
+        Rig r("xray_chunk49_f.gguf", 49, CollectorOptions{}, true);
+        const auto evs = r.tick();
+        const auto tabs = collect(evs, "xray.model.tensors");
+        REQUIRE(tabs.size() == 3);
+        CHECK_EQ(tabs[0]->get("attributes")->get("tensors")->items().size(), static_cast<std::size_t>(24));
+        CHECK_EQ(tabs[1]->get("attributes")->get("tensors")->items().size(), static_cast<std::size_t>(24));
+        CHECK_EQ(tabs[2]->get("attributes")->get("tensors")->items().size(), static_cast<std::size_t>(1));
+        CHECK_EQ(node_count(*tabs[0]->get("attributes")), static_cast<std::size_t>(224));
+        CHECK_EQ(node_count(*tabs[1]->get("attributes")), static_cast<std::size_t>(224));
+        CHECK_EQ(check_budget(evs), 3u);
+    }
+    Rig r("xray_chunk49.gguf", 49, CollectorOptions{}, false);
+    const auto evs = r.tick();
+    const auto tabs = collect(evs, "xray.model.tensors");
+    REQUIRE(tabs.size() == 3);
+    CHECK_EQ(node_count(*tabs[0]->get("attributes")), static_cast<std::size_t>(176));
+    CHECK_EQ(node_count(*tabs[1]->get("attributes")), static_cast<std::size_t>(176));
+}
+
+TEST("collector: xray.faults.tensors is on the main stream (C5)") {
+    Rig r("xray_faults_main.gguf", 8, CollectorOptions{}, true);
+    r.tick();
+    r.fault(2, 4096);
+    const auto evs = r.tick();
+    const auto ft = collect(evs, "xray.faults.tensors");
+    REQUIRE(ft.size() == 1);
+    CHECK(ft[0]->get("producer")->get("stream") == nullptr);
+    std::string inst;
+    Stream st = Stream::samples;
+    std::uint64_t seq = 0;
+    REQUIRE(parse_event_id(ft[0]->get("event_id")->str(), inst, st, seq));
+    CHECK(st == Stream::main);
+    // The same check tells a samples event apart.
+    const Json* sample = find(evs, "xray.faults.sample");
+    REQUIRE(sample != nullptr);
+    REQUIRE(parse_event_id(sample->get("event_id")->str(), inst, st, seq));
+    CHECK(st == Stream::samples);
+}
+
+TEST("collector: a new fault after a keyframe is reported first, nothing queued ahead (C7)") {
+    Rig r("xray_fault_first.gguf", 600, CollectorOptions{}, true);
+    r.tick();
+    for (std::size_t i = 0; i < 600; ++i) r.fault(i, 4096);
+    CHECK(fault_indices(r, r.tick()) == iota_range(0, 512));
+    CHECK(fault_indices(r, r.tick()) == iota_range(512, 600));
+    r.advance_s(60);
+    auto evs = r.tick();
+    CHECK(!table_seqs(evs).empty());
+    CHECK(none(evs, "xray.faults.tensors"));
+    r.fault(599, 4096);
+    evs = r.tick();
+    const auto ft = collect(evs, "xray.faults.tensors");
+    REQUIRE(!ft.empty());
+    CHECK((indices_in(r, *ft[0], "tensors") == std::vector<std::size_t>{599}));
+    CHECK_EQ(ft.size(), static_cast<std::size_t>(1));
+}
+
+TEST("collector: up to 16 fault events per tick in index order, the rest next tick (C8)") {
+    Rig r("xray_fault_batches.gguf", 600, CollectorOptions{}, true);
+    r.tick();
+    for (std::size_t i = 0; i < 600; ++i) r.fault(i, 4096);
+    auto evs = r.tick();
+    auto ft = collect(evs, "xray.faults.tensors");
+    CHECK_EQ(ft.size(), static_cast<std::size_t>(16));
+    for (const Json* e : ft) {
+        CHECK(e->get("attributes")->get("tensors")->items().size() <= 32);
+        CHECK(node_count(*e->get("attributes")) <= 164);
+    }
+    CHECK(fault_indices(r, evs) == iota_range(0, 512));
+    CHECK_EQ(check_budget(evs), 16u);
+
+    evs = r.tick();
+    ft = collect(evs, "xray.faults.tensors");
+    CHECK_EQ(ft.size(), static_cast<std::size_t>(3));  // 32 + 32 + 24
+    CHECK(fault_indices(r, evs) == iota_range(512, 600));
+    for (const auto& f : fault_entries(r, evs)) {
+        CHECK_EQ(f.hard_faults, 1LL);
+        CHECK_EQ(f.total, 1LL);
+    }
+    CHECK(none(r.tick(), "xray.faults.tensors"));
+}
+
+TEST("collector: a late subscriber rebuilds fault totals from the main ring alone (C9)") {
+    CollectorOptions opts;
+    opts.table_interval_s = 0;
+    Rig r("xray_late_totals.gguf", 8, opts, true, 64);
+    r.tick();
+    r.fault(5, 4096);
+    r.tick();
+    for (int t = 0; t < 5000; ++t) REQUIRE(r.c->tick());
+    const auto rb = rebuild(replay_main(r.hub), "xray_late_totals");
+    REQUIRE(rb.has_value());
+    REQUIRE(rb->total.size() == 8);
+    for (std::size_t i = 0; i < 8; ++i) {
+        REQUIRE(rb->total[i].has_value());
+        CHECK_EQ(*rb->total[i], i == 5 ? 1LL : 0LL);
+        CHECK_EQ(*rb->bytes[i], i == 5 ? 4096LL : 0LL);
+    }
+}
+
+TEST("collector: fault events count toward the ring rule; a replay always rebuilds the totals (C10)") {
+    constexpr std::size_t kCap = 256;
+    constexpr std::size_t kQ = kCap / 4;
+    CollectorOptions opts;
+    opts.table_interval_s = 0;
+    Rig r("xray_ring_faults.gguf", 40, opts, true, kCap);
+    std::vector<Json> main_events;
+    for (int t = 0; t < 400; ++t) {
+        if (t > 0) r.fault(7, 4096);
+        const auto evs = r.tick();
+        check_budget(evs);
+        for (const auto& e : evs)
+            if (is_main_stream(e)) main_events.push_back(e);
+        CHECK(has_complete_table(main_events, kCap));
+        const auto rb = rebuild(replay_main(r.hub), "xray_ring_faults");
+        REQUIRE(rb.has_value());
+        const auto models = r.c->models();
+        REQUIRE(models.size() == 1);
+        const auto& m = models[0];
+        REQUIRE(rb->total.size() == m.tensors.size());
+        for (std::size_t i = 0; i < m.tensors.size(); ++i) {
+            REQUIRE(m.fault_reported[i] == m.tensors[i].faults);  // one tensor a tick: never pending
+            REQUIRE(rb->total[i].has_value());
+            CHECK_EQ(*rb->total[i], static_cast<long long>(m.tensors[i].faults));
+            CHECK_EQ(*rb->bytes[i], static_cast<long long>(m.tensors[i].fault_bytes));
+        }
+    }
+    const auto marks = keyframe_marks(main_events, "xray_ring_faults");
+    REQUIRE(marks.size() >= 3);
+    for (std::size_t k = 1; k < marks.size(); ++k) {
+        const std::size_t gap = marks[k] - marks[k - 1];
+        CHECK(gap >= kQ);
+        CHECK(gap <= kQ + 1);  // one fault event per tick
+    }
+}
+
+TEST("collector: other models' table parts do not count toward a model's ring rule (C11)") {
+    CollectorOptions opts;
+    opts.table_interval_s = 0;
+    Rig r("xray_two_static_a.gguf", 240, opts, false, 64);  // 10 parts each, 20 > capacity/4
+    r.add_second("xray_two_static_b.gguf", 240);
+    for (int t = 0; t < 50; ++t) r.tick();
+    const auto models = r.c->models();
+    REQUIRE(models.size() == 2);
+    CHECK_EQ(models[0].table_seq, static_cast<std::uint64_t>(1));
+    CHECK_EQ(models[1].table_seq, static_cast<std::uint64_t>(1));
+}
+
+TEST("collector: each model keeps its own ring mark (C12)") {
+    constexpr std::size_t kCap = 64;
+    constexpr std::size_t kQ = kCap / 4;
+    CollectorOptions opts;
+    opts.table_interval_s = 0;
+    Rig r("xray_two_flap_a.gguf", 240, opts, false, kCap);
+    r.add_second("xray_two_flap_b.gguf", 240);
+    std::vector<Json> main_events;
+    bool on = false;
+    for (int t = 0; t < 80; ++t) {
+        if (t > 0) {
+            on = !on;
+            r.set_resident(0, on);
+            r.set_resident_b(0, on);
+        }
+        const auto evs = r.tick();
+        check_budget(evs);
+        const auto mains = main_only(evs);
+        main_events.insert(main_events.end(), mains.begin(), mains.end());
+        CHECK(has_complete_table(main_events, kCap, "xray_two_flap_a"));
+        CHECK(has_complete_table(main_events, kCap, "xray_two_flap_b"));
+    }
+    for (const char* model : {"xray_two_flap_a", "xray_two_flap_b"}) {
+        const auto marks = keyframe_marks(main_events, model);
+        CHECK(marks.size() >= 3);
+        for (std::size_t k = 1; k < marks.size(); ++k) CHECK(marks[k] - marks[k - 1] >= kQ);
+    }
+}
+
+TEST("collector: a model's own table parts do not count toward its ring rule (C13)") {
+    CollectorOptions opts;
+    opts.table_interval_s = 0;
+    Rig r("xray_own_parts.gguf", 480, opts, false, 64);  // 20 parts >= capacity/4
+    std::size_t keyframes = 0;
+    for (int t = 0; t < 50; ++t) {
+        const auto evs = r.tick();
+        for (const Json* e : collect(evs, "xray.model.tensors"))
+            if (e->get("attributes")->get("part")->as_int() == 0) ++keyframes;
+    }
+    CHECK_EQ(keyframes, static_cast<std::size_t>(1));
+}
+
+TEST("collector: a different file mapped at the same address is unmapped then mapped (C15)") {
+    Rig r("xray_same_base_a.gguf", 8, CollectorOptions{}, false);
+    TestFile other("xray_same_base_b.gguf", 6, "_x");
+    r.tick();
+    r.fp->views[0] = {other.path, kViewBase, other.data.size(), 0};
+    auto evs = r.tick();
+    const std::size_t un = first_index(evs, "xray.model.unmapped");
+    const std::size_t mp = first_index(evs, "xray.model.mapped");
+    const std::size_t tb = first_index(evs, "xray.model.tensors");
+    REQUIRE(un < evs.size());
+    REQUIRE(mp < evs.size());
+    REQUIRE(tb < evs.size());
+    CHECK(un < mp);
+    CHECK(mp < tb);
+    CHECK_EQ(evs[un].get("attributes")->get("model_file")->str(), std::string("xray_same_base_a.gguf"));
+    CHECK_EQ(evs[mp].get("attributes")->get("model_file")->str(), std::string("xray_same_base_b.gguf"));
+    const auto tabs = collect(evs, "xray.model.tensors");
+    REQUIRE(tabs.size() == 1);
+    CHECK_EQ(tabs[0]->get("attributes")->get("table_seq")->as_int(), 1LL);
+    const auto& rows = tabs[0]->get("attributes")->get("tensors")->items();
+    REQUIRE(rows.size() == other.model.tensors.size());
+    for (std::size_t i = 0; i < rows.size(); ++i) CHECK_EQ(rows[i].get("tensor")->str(), other.model.tensors[i].name);
+
+    // The same file at another file offset is a new mapping too.
+    r.fp->views[0] = {other.path, kViewBase, other.data.size() - 4096, 4096};
+    evs = r.tick();
+    const std::size_t un2 = first_index(evs, "xray.model.unmapped");
+    const std::size_t mp2 = first_index(evs, "xray.model.mapped");
+    CHECK(mp2 < evs.size());
+    CHECK(un2 < mp2);
+    CHECK((table_seqs(evs) == std::vector<long long>{1}));
+}
+
+TEST("collector: in a keyframe tick fault deltas precede the table and agree with its rows (C16)") {
+    Rig r("xray_key_faults.gguf", 40, CollectorOptions{}, true);
+    r.tick();
+    r.fault(3, 4096);
+    r.fault(30, 4096);
+    r.fault(30, 8192);
+    r.advance_s(60);
+    const auto evs = r.tick();
+    std::size_t last_fault = 0, first_table = evs.size();
+    bool any_fault = false;
+    for (std::size_t k = 0; k < evs.size(); ++k) {
+        const std::string type = evs[k].get("event_type")->str();
+        if (type == "xray.faults.tensors") {
+            last_fault = k;
+            any_fault = true;
+        }
+        if (type == "xray.model.tensors" && first_table == evs.size()) first_table = k;
+    }
+    REQUIRE(any_fault);
+    REQUIRE(first_table < evs.size());
+    CHECK(last_fault < first_table);
+    const auto fe = fault_entries(r, evs);
+    REQUIRE(fe.size() == 2);
+    std::map<std::size_t, std::pair<long long, long long>> rows;  // index -> (total, bytes)
+    for (const Json* t : collect(evs, "xray.model.tensors"))
+        for (const auto& row : t->get("attributes")->get("tensors")->items())
+            rows[r.index_of(row.get("tensor")->str())] = {row.get("hard_faults_total")->as_int(),
+                                                           row.get("hard_fault_bytes_total")->as_int()};
+    for (const auto& f : fe) {
+        REQUIRE(rows.count(f.idx) == 1);
+        CHECK_EQ(rows[f.idx].first, f.total);
+        CHECK_EQ(rows[f.idx].second, f.bytes);
+    }
+    CHECK_EQ(rows[30].first, 2LL);
+    CHECK_EQ(rows[30].second, 12288LL);
+}
+
+TEST("collector: a seeded script never lets a fresh main replay disagree with the truth (C17)") {
+    constexpr std::size_t kCap = 128;
+    constexpr std::size_t kNa = 40, kNb = 30;
+    Rig r("xray_prop_a.gguf", kNa, CollectorOptions{}, true, kCap);
+    r.add_second("xray_prop_b.gguf", kNb);
+    std::uint64_t state = 0x2545F4914F6CDD1Dull;
+    auto rnd = [&state](std::uint64_t n) {  // 64-bit LCG (Knuth MMIX constants), high bits
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        return (state >> 33) % n;
+    };
+    std::vector<bool> res_a(kNa, false), res_b(kNb, false);
+    std::vector<long long> faults_a(kNa, 0), faults_b(kNb, 0);
+    bool b_mapped = true;
+    std::size_t remaps = 0, rebuilt = 0;
+
+    auto verify = [&](const std::vector<Json>& main_events, const std::vector<ModelState>& models,
+                      const std::string& label, const GgufModel& g, const std::vector<bool>& res,
+                      const std::vector<long long>& truth, bool mapped) {
+        const auto rb = rebuild(main_events, label);
+        if (!mapped) {
+            CHECK(!rb.has_value());
+            return;
+        }
+        REQUIRE(rb.has_value());  // the ring rule keeps a complete table in the replay
+        ++rebuilt;
+        const ModelState* m = model_by_label(models, label);
+        REQUIRE(m != nullptr);
+        bool pending = false;
+        for (std::size_t i = 0; i < m->tensors.size(); ++i)
+            if (m->fault_reported[i] != m->tensors[i].faults) pending = true;
+        REQUIRE(rb->names.size() == g.tensors.size());
+        for (std::size_t i = 0; i < g.tensors.size(); ++i) {
+            CHECK_EQ(rb->names[i], g.tensors[i].name);
+            CHECK(std::fabs(rb->ratio[i] - (res[i] ? 1.0 : 0.0)) < 0.05);
+            REQUIRE(rb->total[i].has_value());
+            REQUIRE(rb->bytes[i].has_value());
+            if (!pending) {
+                CHECK_EQ(*rb->total[i], truth[i]);
+                CHECK_EQ(*rb->bytes[i], truth[i] * 4096);
+            }
+        }
+    };
+
+    for (int t = 0; t < 300; ++t) {
+        if (t > 0 && rnd(20) == 0) {  // unmap or map the second model again
+            if (b_mapped) {
+                r.unmap_second();
+            } else {
+                r.map_second();
+                std::fill(faults_b.begin(), faults_b.end(), 0LL);
+            }
+            b_mapped = !b_mapped;
+            ++remaps;
+        }
+        for (std::uint64_t k = rnd(4); k > 0; --k) {
+            const std::size_t i = static_cast<std::size_t>(rnd(kNa));
+            res_a[i] = !res_a[i];
+            r.set_resident(i, res_a[i]);
+        }
+        for (std::uint64_t k = rnd(4); k > 0; --k) {
+            const std::size_t i = static_cast<std::size_t>(rnd(kNb));
+            res_b[i] = !res_b[i];
+            r.set_resident_b(i, res_b[i]);
+        }
+        for (std::uint64_t k = rnd(4); k > 0; --k) {
+            const std::size_t i = static_cast<std::size_t>(rnd(kNa));
+            r.fault(i, 4096);
+            ++faults_a[i];
+        }
+        if (b_mapped)
+            for (std::uint64_t k = rnd(4); k > 0; --k) {
+                const std::size_t i = static_cast<std::size_t>(rnd(kNb));
+                r.fault_b(i, 4096);
+                ++faults_b[i];
+            }
+        const std::uint64_t step = rnd(12);
+        if (step == 0) r.advance_s(61);                                         // timed keyframe
+        else if (step == 1 && r.now > 40000000000ull) r.now -= 20000000000ull;  // clock goes backwards
+        else r.advance_s(step % 3);
+        const auto evs = r.tick();
+        check_budget(evs);
+        const auto main_events = replay_main(r.hub);
+        const auto models = r.c->models();
+        verify(main_events, models, "xray_prop_a", r.model, res_a, faults_a, true);
+        verify(main_events, models, "xray_prop_b", r.b->model, res_b, faults_b, b_mapped);
+    }
+    CHECK(remaps >= 4);   // the script did exercise re-mapping
+    CHECK(rebuilt > 300);  // the second model was rebuilt too, not only the first
 }

@@ -78,11 +78,15 @@ sonder-xray gguf D:\models\qwen2.5-coder-7b-q4_k_m.gguf
 ```
 
 Options: `--interval MS` (default 1000), `--table-interval S` (default 60; how
-often the per-tensor table is re-sent, 0 = no timed re-send, otherwise at least
-1; a table is also re-sent whenever a quarter of the event ring has filled
-since the last one, so a late subscriber always replays a complete table; each
-table is followed by a re-send of the per-tensor hard-fault totals, and no
-`xray.tensors.changed` for that model in the same tick),
+often the per-tensor table is re-sent; a plain decimal number such as `60`,
+`0.5` or `1e2`; 0 = no timed re-send, a value between 0 and 1 counts as 1; a
+model's table is also re-sent once a quarter of the main event ring, not
+counting table parts, has been emitted since its last table began, with any
+`S`, so a late subscriber's replay holds a complete table while all tables fit
+the ring as described in [docs/EVENTS.md](docs/EVENTS.md); there is no
+`xray.tensors.changed` for that model in the tick that sends its table; with
+`--hard-faults` the per-tensor fault totals ride in the table rows, and
+`xray.faults.tensors` carries only the tensors whose totals rose),
 `--listen HOST:PORT`, `--no-serve`,
 `--token-file PATH` (required for a non-loopback `--listen`),
 `--cors-origin ORIGIN` (repeatable; the Observatory dev, preview and Tauri

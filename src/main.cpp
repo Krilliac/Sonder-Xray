@@ -53,8 +53,11 @@ const char* kUsage =
     "Options:\n"
     "  --interval MS           sample period (default 1000, minimum 100)\n"
     "  --table-interval S      resend the per-tensor table (xray.model.tensors) every S seconds\n"
-    "                          (default 60; 0 = no timed resend; otherwise at least 1; a table is\n"
-    "                          also resent when a quarter of the event ring has filled since)\n"
+    "                          (default 60; 0 = no timed resend; a value between 0 and 1 counts\n"
+    "                          as 1; a plain decimal number such as 60, 0.5 or 1e2). A model's\n"
+    "                          table is also resent once a quarter of the main event ring (2048\n"
+    "                          events), not counting table parts, has been emitted since its\n"
+    "                          last table began, with any S\n"
     "  --listen HOST:PORT      producer address (default 127.0.0.1:11439)\n"
     "  --no-serve              do not serve telemetry\n"
     "  --token-file PATH       require this bearer token on every request\n"
@@ -139,13 +142,38 @@ struct AttachArgs {
     std::vector<std::string> origins;
 };
 
-// Whole argument must be a finite number >= 0. 0 stays 0 (no timed re-send);
-// anything between 0 and 1 is raised to 1 second.
+// The whole argument must be a plain decimal number: digits, an optional fraction
+// (".digits") and an optional exponent ("e" or "E", an optional sign, digits). No
+// sign, spaces, hex, nan or inf. A value that overflows, or that underflows to 0
+// from non-zero digits (1e-400), is refused. 0 stays 0 (no timed re-send); anything
+// between 0 and 1 is raised to 1 second.
 bool parse_table_interval(const std::string& s, double& out) {
-    if (s.empty() || std::isspace(static_cast<unsigned char>(s.front()))) return false;
+    const std::size_t n = s.size();
+    std::size_t i = 0;
+    auto digits = [&]() {
+        const std::size_t start = i;
+        while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
+        return i > start;
+    };
+    if (!digits()) return false;
+    if (i < n && s[i] == '.') {
+        ++i;
+        if (!digits()) return false;
+    }
+    const std::size_t mantissa_end = i;
+    if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+        ++i;
+        if (i < n && (s[i] == '+' || s[i] == '-')) ++i;
+        if (!digits()) return false;
+    }
+    if (i != n) return false;
+    bool nonzero = false;
+    for (std::size_t k = 0; k < mantissa_end; ++k)
+        if (s[k] >= '1' && s[k] <= '9') nonzero = true;
     char* end = nullptr;
     const double v = std::strtod(s.c_str(), &end);
-    if (end == s.c_str() || *end != '\0' || !std::isfinite(v) || v < 0.0) return false;
+    if (end != s.c_str() + n || !std::isfinite(v)) return false;  // overflow gives HUGE_VAL
+    if (v == 0.0 && nonzero) return false;                        // underflowed to 0
     out = v == 0.0 ? 0.0 : std::max(1.0, v);
     return true;
 }
