@@ -83,15 +83,28 @@ often the per-tensor table is re-sent; a plain decimal number such as `60`,
 model's table is also re-sent once half of the main event ring, counting every
 main-stream event, has been emitted since its last table began, with any `S`,
 so a late subscriber's replay holds a complete table within the bound described
-in [docs/EVENTS.md](docs/EVENTS.md); there is no
-`xray.tensors.changed` for that model in the tick that sends its table; with
-`--hard-faults` the per-tensor fault totals ride in the table rows, and
+in [docs/EVENTS.md](docs/EVENTS.md); beyond that bound a table can be re-sent
+every tick; with `0` on a quiet system a subscriber that joins with
+`since=now` gets no table until main-stream traffic triggers that rule; there
+is no `xray.tensors.changed` for that model in the tick that sends its table;
+with `--hard-faults` the per-tensor fault totals ride in the table rows, and
 `xray.faults.tensors` carries only the tensors whose totals rose),
 `--listen HOST:PORT`, `--no-serve`,
 `--token-file PATH` (required for a non-loopback `--listen`),
 `--cors-origin ORIGIN` (repeatable; the Observatory dev, preview and Tauri
 origins are allowed by default), `--si-token-file PATH`, `--duration S`,
 `--quiet`, `--ascii`.
+
+Every model event carries `mapping`, a number unique within one X-ray run that
+identifies one view of one file (a re-map gets a new one). Two models can share
+a file name, so consumers key a model on the producer instance plus `mapping`.
+
+With `--hard-faults`, faults are counted by the time they happened, from the
+moment X-ray first sees a mapping. ETW delivers them up to about a second late;
+a late fault still counts for its mapping while that mapping is at its address,
+and is dropped if the view went away in the meantime (it is not charged to a
+view that replaced it at the same address). `xray.faults.sample` reports how
+many were dropped this way in `dropped_before_seen`.
 
 The console view shows one shaded cell per layer (cold, under 25%, under
 50%, under 90%, resident), the residency of each tensor group (attention,

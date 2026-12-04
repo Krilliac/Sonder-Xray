@@ -19,6 +19,14 @@ bool ends_with_gguf(const std::string& p) {
     return tail == ".gguf";
 }
 
+// The key fields of every event about one mapping: `model` and `model_file` name the file,
+// `mapping` tells two mappings of the same name apart (consumers key on it).
+void set_model_key(Json& a, const ModelState& m) {
+    a.set("model", m.label);
+    a.set("model_file", m.file);
+    a.set("mapping", static_cast<unsigned long long>(m.mapping));
+}
+
 std::size_t layer_bucket(int layer_count) {
     if (layer_count <= static_cast<int>(kMaxLayersPerEvent)) return 1;
     return (static_cast<std::size_t>(layer_count) + kMaxLayersPerEvent - 1) / kMaxLayersPerEvent;
@@ -84,6 +92,11 @@ void Collector::set_fault_tracer(std::unique_ptr<FaultTracer> t, const std::stri
     std::lock_guard<std::mutex> l(mu_);
     tracer_ = std::move(t);
     fault_status_ = status;
+    // Mappings seen before the tracer existed count faults from now on, on its clock.
+    if (tracer_) {
+        const std::uint64_t now = tracer_->now_ns();
+        for (auto& [base, m] : models_) m.seen_ns = now;
+    }
     tracing_announced_ = true;
     if (hub_) hub_->emit("xray.fault_tracing", fault_tracing_attributes());
 }
@@ -110,8 +123,7 @@ std::string Collector::fault_status() const {
 void Collector::emit_model(const ModelState& m, const char* type) {
     if (!hub_) return;
     Json a = Json::object();
-    a.set("model", m.label);
-    a.set("model_file", m.file);
+    set_model_key(a, m);
     a.set("pid", probe_->info().pid);
     a.set("file_bytes", static_cast<unsigned long long>(m.gguf.file_bytes));
     a.set("view_bytes", static_cast<unsigned long long>(m.view.bytes));
@@ -131,6 +143,10 @@ void Collector::emit_model(const ModelState& m, const char* type) {
 }
 
 void Collector::attach_new_models(const std::vector<MappedFile>& views) {
+    // Read after `views` was taken, so a view that replaced another at the same base was
+    // already in place when this clock value was read: a fault stamped earlier cannot be
+    // one of the new view's.
+    const std::uint64_t seen_ns = tracer_ ? tracer_->now_ns() : 0;
     std::map<std::uint64_t, bool> seen;
     for (const auto& v : views) {
         if (!ends_with_gguf(v.path) || v.bytes < opts_.min_model_bytes) continue;
@@ -164,6 +180,8 @@ void Collector::attach_new_models(const std::vector<MappedFile>& views) {
         m.gguf = std::move(*g);
         m.label = path_stem(v.path);
         m.file = path_basename(v.path);
+        m.mapping = next_mapping_++;
+        m.seen_ns = seen_ns;
         m.tensors.resize(m.gguf.tensors.size());
         m.last_ratio.assign(m.gguf.tensors.size(), 0.0);  // overwritten by the first table before any change scan
         m.fault_reported.assign(m.gguf.tensors.size(), 0);
@@ -230,6 +248,12 @@ void Collector::charge_faults(const std::vector<HardFault>& faults) {
         --it;
         auto& m = it->second;
         if (f.address >= m.view.base + m.view.bytes) continue;
+        // Delivery can lag: a fault from before this mapping was first seen belongs to an
+        // earlier mapping at this address (or to a time X-ray did not watch), not to this one.
+        if (f.time_ns < m.seen_ns) {
+            ++dropped_unseen_;
+            continue;
+        }
         ++m.faults_tick;
         m.fault_bytes_tick += f.bytes;
         ++m.faults_total;
@@ -315,8 +339,7 @@ bool Collector::emit_table(ModelState& m) {
             arr.push(std::move(tj));
         }
         Json a = Json::object();
-        a.set("model", m.label);
-        a.set("model_file", m.file);
+        set_model_key(a, m);
         a.set("table_seq", static_cast<unsigned long long>(m.table_seq));
         a.set("part", static_cast<unsigned long long>(part));
         a.set("parts", static_cast<unsigned long long>(parts));
@@ -368,8 +391,7 @@ void Collector::emit_tensor_changes(ModelState& m) {
     if (!cur.items().empty()) batches.push_back(std::move(cur));
     for (auto& changes : batches) {
         Json c = Json::object();
-        c.set("model", m.label);
-        c.set("model_file", m.file);
+        set_model_key(c, m);
         c.set("changes", std::move(changes));
         hub_->emit("xray.tensors.changed", std::move(c), Stream::main, m.si.model_instance_id);
     }
@@ -414,8 +436,7 @@ void Collector::emit_tensor_faults(ModelState& m) {
     if (!cur.items().empty()) batches.push_back(std::move(cur));
     for (auto& entries : batches) {
         Json a = Json::object();
-        a.set("model", m.label);
-        a.set("model_file", m.file);
+        set_model_key(a, m);
         a.set("tensors", std::move(entries));
         hub_->emit("xray.faults.tensors", std::move(a), Stream::main, m.si.model_instance_id);
     }
@@ -447,8 +468,7 @@ void Collector::emit_samples(std::uint64_t fault_delta) {
             }
         }
         Json a = Json::object();
-        a.set("model", m.label);
-        a.set("model_file", m.file);
+        set_model_key(a, m);
         a.set("total_bytes", static_cast<unsigned long long>(m.total_pages * ps));
         a.set("resident_bytes", static_cast<unsigned long long>(m.resident_pages * ps));
         a.set("resident_ratio", r4(m.total_pages ? static_cast<double>(m.resident_pages) / m.total_pages : 0));
@@ -477,8 +497,7 @@ void Collector::emit_samples(std::uint64_t fault_delta) {
 
         if (tracer_) {
             Json f = Json::object();
-            f.set("model", m.label);
-            f.set("model_file", m.file);
+            set_model_key(f, m);
             f.set("hard_faults", static_cast<unsigned long long>(m.faults_tick));
             f.set("hard_fault_bytes", static_cast<unsigned long long>(m.fault_bytes_tick));
             f.set("hard_faults_total", static_cast<unsigned long long>(m.faults_total));
@@ -491,6 +510,7 @@ void Collector::emit_samples(std::uint64_t fault_delta) {
             for (const auto& [name, v] : gfaults) gf.set(name, static_cast<unsigned long long>(v));
             f.set("groups_total", std::move(gf));
             f.set("tracer_dropped", static_cast<unsigned long long>(tracer_->dropped()));
+            f.set("dropped_before_seen", static_cast<unsigned long long>(dropped_unseen_));
             hub_->emit("xray.faults.sample", std::move(f), Stream::samples, m.si.model_instance_id);
 
             // Main-stream fault deltas first, in keyframe ticks too: a table that follows
@@ -558,12 +578,15 @@ bool Collector::tick() {
     }
     ++ticks_;
     resend_state_if_due();  // before any model's events of this tick
-    // Faults drained now happened since the previous tick, so they belong to the models
-    // mapped during that interval: charge them before a view that went away (or was
-    // replaced at the same address) is dropped. A model first seen in this tick gets
-    // nothing from its first partial interval; it starts with this tick's 0 and is
-    // charged from the next drain on. charge_faults also resets every model's per-tick
-    // counts, so a newly attached model's xray.faults.sample shows 0 for this tick.
+    // Faults drained now were delivered since the previous tick; most happened in that
+    // interval, but delivery can lag (ETW flushes about once a second). Charge them against
+    // the models known before this tick re-reads the views, so a view that went away (or
+    // was replaced at the same address) still takes its own faults delivered in time. A
+    // fault counts for a mapping only if it is stamped at or after the mapping's seen_ns, so
+    // a late fault of a replaced view is dropped rather than charged to its successor, and a
+    // model first seen in this tick gets nothing from before it was seen. charge_faults also
+    // resets every model's per-tick counts, so a newly attached model's xray.faults.sample
+    // shows 0 for this tick.
     if (tracer_) charge_faults(tracer_->drain());
     attach_new_models(probe_->mapped_files());
     for (auto& [base, m] : models_) measure(m);
