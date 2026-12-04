@@ -95,16 +95,18 @@ with `--hard-faults` the per-tensor fault totals ride in the table rows, and
 origins are allowed by default), `--si-token-file PATH`, `--duration S`,
 `--quiet`, `--ascii`.
 
-Every model event carries `mapping`, a number unique within one X-ray run that
-identifies one view of one file (a re-map gets a new one). Two models can share
+Every event about a mapping carries `mapping`, a number unique within one X-ray
+run that identifies one view of one file (a re-map gets a new one;
+`xray.model.unreadable` names no mapping and has none). Two models can share
 a file name, so consumers key a model on the producer instance plus `mapping`.
 
 With `--hard-faults`, faults are counted by the time they happened, from the
 moment X-ray first sees a mapping. ETW delivers them up to about a second late;
-a late fault still counts for its mapping while that mapping is at its address,
-and is dropped if the view went away in the meantime (it is not charged to a
-view that replaced it at the same address). `xray.faults.sample` reports how
-many were dropped this way in `dropped_before_seen`.
+a late fault still counts for its mapping while that mapping is at its address.
+If the view went away in the meantime the fault is not counted: when another
+view replaced it at the same address the fault is not charged to that view and
+`xray.faults.sample` counts it in `dropped_before_seen`; when nothing is mapped
+at the address any more it is ignored and not counted there.
 
 The console view shows one shaded cell per layer (cold, under 25%, under
 50%, under 90%, resident), the residency of each tensor group (attention,

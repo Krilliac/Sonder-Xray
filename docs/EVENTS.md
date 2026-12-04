@@ -79,6 +79,12 @@ So:
   events. This includes faults that happen on a new view at the same address
   after the swap but before X-ray's next tick reads the views (their time is
   after the old mapping was seen), so the new mapping does not get them either.
+- On Windows a fault's time is the ETW event's timestamp, not the `InitialTime` in
+  its payload. If the event is logged when the disk read completes, a fault that
+  began before X-ray first saw a view and completed after is counted for it.
+- A view that is unmapped and mapped again at the same address, file and offset
+  between two ticks is not seen as a re-map: it keeps its `mapping`, its totals
+  and its first-seen time.
 
 ## Ring bound
 
