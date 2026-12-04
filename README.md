@@ -34,7 +34,7 @@ X-ray has nothing to map tensors onto; the console says so.
 
 ## Build
 
-Windows (Visual Studio 2022, CMake 3.21+):
+Windows (Visual Studio 2022 or newer, CMake 3.21+; the preset uses the newest one installed):
 
 ```powershell
 cmake --preset msvc-release
