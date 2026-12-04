@@ -1,0 +1,465 @@
+#include "collector.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+
+namespace xray {
+
+namespace {
+
+constexpr std::size_t kMaxLayersPerEvent = 128;  // Observatory attribute array cap
+
+double r4(double v) { return std::round(v * 10000.0) / 10000.0; }
+
+bool ends_with_gguf(const std::string& p) {
+    if (p.size() < 5) return false;
+    std::string tail = p.substr(p.size() - 5);
+    for (auto& c : tail) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return tail == ".gguf";
+}
+
+std::size_t layer_bucket(int layer_count) {
+    if (layer_count <= static_cast<int>(kMaxLayersPerEvent)) return 1;
+    return (static_cast<std::size_t>(layer_count) + kMaxLayersPerEvent - 1) / kMaxLayersPerEvent;
+}
+
+}  // namespace
+
+std::string path_basename(const std::string& p) {
+    const auto s = p.find_last_of("/\\");
+    return s == std::string::npos ? p : p.substr(s + 1);
+}
+
+std::string path_stem(const std::string& p) {
+    std::string b = path_basename(p);
+    const auto dot = b.rfind('.');
+    return dot == std::string::npos || dot == 0 ? b : b.substr(0, dot);
+}
+
+Collector::Collector(std::unique_ptr<Probe> probe, TelemetryHub* hub, CollectorOptions opts)
+    : probe_(std::move(probe)), hub_(hub), opts_(opts) {
+    if (hub_) {
+        const auto& pi = probe_->info();
+        Json a = Json::object();
+        a.set("pid", pi.pid);
+        a.set("process_name", pi.name);
+        a.set("platform", platform_name());
+        a.set("page_size", static_cast<unsigned long long>(pi.page_size));
+        a.set("large_page_minimum", static_cast<unsigned long long>(pi.large_page_minimum));
+        hub_->emit("xray.attached", std::move(a));
+    }
+}
+
+void Collector::set_fault_tracer(std::unique_ptr<FaultTracer> t, const std::string& status) {
+    std::lock_guard<std::mutex> l(mu_);
+    tracer_ = std::move(t);
+    fault_status_ = status;
+    if (hub_) {
+        Json a = Json::object();
+        a.set("pid", probe_->info().pid);
+        a.set("hard_fault_tracing", status);
+        hub_->emit("xray.fault_tracing", std::move(a));
+    }
+}
+
+void Collector::set_si_links(std::vector<SiModelLink> links, const std::string& si_instance_id) {
+    std::lock_guard<std::mutex> l(mu_);
+    si_links_ = std::move(links);
+    si_instance_id_ = si_instance_id;
+    for (auto& [base, m] : models_) {
+        SiModelLink found;
+        for (const auto& s : si_links_)
+            if (!s.file.empty() && s.file == m.file) found = s;
+        const bool changed = found.model != m.si.model || found.model_instance_id != m.si.model_instance_id;
+        m.si = found;
+        if (changed && !found.model.empty()) emit_model(m, "xray.model.linked");
+    }
+}
+
+std::string Collector::fault_status() const {
+    std::lock_guard<std::mutex> l(mu_);
+    return fault_status_;
+}
+
+void Collector::emit_model(const ModelState& m, const char* type) {
+    if (!hub_) return;
+    Json a = Json::object();
+    a.set("model", m.label);
+    a.set("model_file", m.file);
+    a.set("pid", probe_->info().pid);
+    a.set("file_bytes", static_cast<unsigned long long>(m.gguf.file_bytes));
+    a.set("view_bytes", static_cast<unsigned long long>(m.view.bytes));
+    a.set("view_offset", static_cast<unsigned long long>(m.view.file_offset));
+    a.set("architecture", m.gguf.architecture);
+    a.set("gguf_name", m.gguf.name);
+    a.set("gguf_version", m.gguf.version);
+    a.set("tensor_count", static_cast<unsigned long long>(m.gguf.tensors.size()));
+    a.set("layer_count", m.gguf.layer_count);
+    a.set("data_offset", static_cast<unsigned long long>(m.gguf.data_offset));
+    a.set("page_size", static_cast<unsigned long long>(probe_->info().page_size));
+    if (!m.si.model.empty()) {
+        a.set("si_model", m.si.model);
+        a.set("si_instance_id", si_instance_id_);
+    }
+    hub_->emit(type, std::move(a), Stream::main, m.si.model_instance_id);
+}
+
+void Collector::attach_new_models(const std::vector<MappedFile>& views) {
+    std::map<std::uint64_t, bool> seen;
+    for (const auto& v : views) {
+        if (!ends_with_gguf(v.path) || v.bytes < opts_.min_model_bytes) continue;
+        seen[v.base] = true;
+        if (models_.count(v.base)) {
+            models_[v.base].view.bytes = v.bytes;
+            continue;
+        }
+        GgufError err;
+        auto g = read_gguf(v.path, err);
+        if (!g) {
+            if (!rejected_.count(v.path)) {
+                rejected_[v.path] = err.message;
+                if (hub_) {
+                    Json a = Json::object();
+                    a.set("model_file", path_basename(v.path));
+                    a.set("reason", err.message);
+                    hub_->emit("xray.model.unreadable", std::move(a));
+                }
+            }
+            continue;
+        }
+        ModelState m;
+        m.view = v;
+        m.gguf = std::move(*g);
+        m.label = path_stem(v.path);
+        m.file = path_basename(v.path);
+        m.tensors.resize(m.gguf.tensors.size());
+        m.last_ratio.assign(m.gguf.tensors.size(), -1.0);
+        for (const auto& s : si_links_)
+            if (!s.file.empty() && s.file == m.file) m.si = s;
+        emit_model(m, "xray.model.mapped");
+        models_.emplace(v.base, std::move(m));
+    }
+    for (auto it = models_.begin(); it != models_.end();) {
+        if (!seen.count(it->first)) {
+            emit_model(it->second, "xray.model.unmapped");
+            it = models_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void Collector::measure(ModelState& m) {
+    const std::uint64_t file_end = m.gguf.file_bytes > m.view.file_offset ? m.gguf.file_bytes - m.view.file_offset : 0;
+    const std::uint64_t span = std::min(m.view.bytes, file_end);
+    PageMap pm;
+    std::string err;
+    if (span == 0 || !probe_->query_pages(m.view.base, span, pm, err)) return;
+    const std::uint64_t ps = pm.page_size;
+    m.numa_pages.clear();
+    m.resident_pages = m.large_pages = m.locked_pages = m.shared_pages = 0;
+    m.total_pages = pm.flags.size();
+    for (std::size_t i = 0; i < pm.flags.size(); ++i) {
+        const auto f = pm.flags[i];
+        if (!(f & kResident)) continue;
+        ++m.resident_pages;
+        ++m.numa_pages[pm.node[i]];
+        if (f & kLargePage) ++m.large_pages;
+        if (f & kLocked) ++m.locked_pages;
+        if (f & kShared) ++m.shared_pages;
+    }
+    for (std::size_t ti = 0; ti < m.gguf.tensors.size(); ++ti) {
+        const auto& t = m.gguf.tensors[ti];
+        auto& st = m.tensors[ti];
+        st.pages = st.resident = st.large = st.locked = st.shared = 0;
+        if (t.bytes == 0 || t.file_offset < m.view.file_offset) continue;
+        const std::uint64_t addr = m.view.base + (t.file_offset - m.view.file_offset);
+        if (addr < pm.base) continue;
+        const std::uint64_t first = (addr - pm.base) / ps;
+        const std::uint64_t last = std::min<std::uint64_t>((addr + t.bytes - 1 - pm.base) / ps, pm.flags.size() - 1);
+        for (std::uint64_t p = first; p <= last && p < pm.flags.size(); ++p) {
+            const auto f = pm.flags[static_cast<std::size_t>(p)];
+            ++st.pages;
+            if (f & kResident) ++st.resident;
+            if (f & kLargePage) ++st.large;
+            if (f & kLocked) ++st.locked;
+            if (f & kShared) ++st.shared;
+        }
+    }
+}
+
+void Collector::charge_faults(const std::vector<HardFault>& faults) {
+    for (auto& [base, m] : models_) m.faults_tick = m.fault_bytes_tick = 0;
+    for (const auto& f : faults) {
+        auto it = models_.upper_bound(f.address);
+        if (it == models_.begin()) continue;
+        --it;
+        auto& m = it->second;
+        if (f.address >= m.view.base + m.view.bytes) continue;
+        ++m.faults_tick;
+        m.fault_bytes_tick += f.bytes;
+        ++m.faults_total;
+        m.fault_bytes_total += f.bytes;
+        const std::uint64_t off = f.address - m.view.base + m.view.file_offset;
+        const auto& ts = m.gguf.tensors;
+        auto ti = std::upper_bound(ts.begin(), ts.end(), off,
+                                   [](std::uint64_t o, const GgufTensor& t) { return o < t.file_offset; });
+        if (ti == ts.begin()) continue;
+        --ti;
+        if (off >= ti->file_offset + ti->bytes) continue;
+        auto& st = m.tensors[static_cast<std::size_t>(ti - ts.begin())];
+        ++st.faults;
+        st.fault_bytes += f.bytes;
+    }
+}
+
+void Collector::emit_samples(std::uint64_t fault_delta) {
+    if (!hub_) return;
+    const std::uint64_t ps = probe_->info().page_size;
+    for (auto& [base, m] : models_) {
+        const std::size_t bucket = layer_bucket(m.gguf.layer_count);
+        const std::size_t nslots = m.gguf.layer_count > 0 ? (static_cast<std::size_t>(m.gguf.layer_count) + bucket - 1) / bucket : 0;
+        std::vector<std::uint64_t> lp(nslots, 0), lr(nslots, 0), lf(nslots, 0);
+        std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> groups;  // pages, resident
+        std::map<std::string, std::uint64_t> gfaults;
+        for (std::size_t i = 0; i < m.tensors.size(); ++i) {
+            const auto& t = m.gguf.tensors[i];
+            const auto& st = m.tensors[i];
+            auto& g = groups[t.group];
+            g.first += st.pages;
+            g.second += st.resident;
+            gfaults[t.group] += st.faults;
+            if (t.layer >= 0) {
+                const std::size_t slot = static_cast<std::size_t>(t.layer) / bucket;
+                if (slot < nslots) {
+                    lp[slot] += st.pages;
+                    lr[slot] += st.resident;
+                    lf[slot] += st.faults;
+                }
+            }
+        }
+        Json a = Json::object();
+        a.set("model", m.label);
+        a.set("model_file", m.file);
+        a.set("total_bytes", static_cast<unsigned long long>(m.total_pages * ps));
+        a.set("resident_bytes", static_cast<unsigned long long>(m.resident_pages * ps));
+        a.set("resident_ratio", r4(m.total_pages ? static_cast<double>(m.resident_pages) / m.total_pages : 0));
+        a.set("large_page_bytes", static_cast<unsigned long long>(m.large_pages * ps));
+        a.set("locked_bytes", static_cast<unsigned long long>(m.locked_pages * ps));
+        a.set("shared_bytes", static_cast<unsigned long long>(m.shared_pages * ps));
+        Json numa = Json::array();
+        for (const auto& [node, pages] : m.numa_pages) {
+            if (numa.items().size() >= 16) break;
+            Json n = Json::object();
+            n.set("node", node);
+            n.set("bytes", static_cast<unsigned long long>(pages * ps));
+            numa.push(std::move(n));
+        }
+        a.set("numa", std::move(numa));
+        Json g = Json::object();
+        for (const auto& [name, pr] : groups)
+            g.set(name, r4(pr.first ? static_cast<double>(pr.second) / pr.first : 0));
+        a.set("groups", std::move(g));
+        a.set("layer_count", m.gguf.layer_count);
+        a.set("layer_bucket", static_cast<unsigned long long>(bucket));
+        Json layers = Json::array();
+        for (std::size_t i = 0; i < nslots; ++i) layers.push(r4(lp[i] ? static_cast<double>(lr[i]) / lp[i] : 0));
+        a.set("layers", std::move(layers));
+        hub_->emit("xray.residency.sample", std::move(a), Stream::samples, m.si.model_instance_id);
+
+        if (tracer_) {
+            Json f = Json::object();
+            f.set("model", m.label);
+            f.set("model_file", m.file);
+            f.set("hard_faults", static_cast<unsigned long long>(m.faults_tick));
+            f.set("hard_fault_bytes", static_cast<unsigned long long>(m.fault_bytes_tick));
+            f.set("hard_faults_total", static_cast<unsigned long long>(m.faults_total));
+            f.set("hard_fault_bytes_total", static_cast<unsigned long long>(m.fault_bytes_total));
+            f.set("layer_bucket", static_cast<unsigned long long>(bucket));
+            Json lfj = Json::array();
+            for (auto v : lf) lfj.push(static_cast<unsigned long long>(v));
+            f.set("layers_total", std::move(lfj));
+            Json gf = Json::object();
+            for (const auto& [name, v] : gfaults) gf.set(name, static_cast<unsigned long long>(v));
+            f.set("groups_total", std::move(gf));
+            f.set("tracer_dropped", static_cast<unsigned long long>(tracer_->dropped()));
+            hub_->emit("xray.faults.sample", std::move(f), Stream::samples, m.si.model_instance_id);
+        }
+
+        // Tensors whose residency moved since the last report.
+        Json changes = Json::array();
+        for (std::size_t i = 0; i < m.tensors.size(); ++i) {
+            const double now = m.tensors[i].ratio();
+            if (m.last_ratio[i] < 0) {  // first measurement: baseline only
+                m.last_ratio[i] = now;
+                continue;
+            }
+            if (std::fabs(now - m.last_ratio[i]) < opts_.change_threshold) continue;
+            if (changes.items().size() >= opts_.max_changed_per_event) break;  // the rest report next tick
+            Json c = Json::object();
+            c.set("tensor", m.gguf.tensors[i].name);
+            c.set("from", r4(m.last_ratio[i]));
+            c.set("to", r4(now));
+            changes.push(std::move(c));
+            m.last_ratio[i] = now;
+        }
+        if (!changes.items().empty()) {
+            Json c = Json::object();
+            c.set("model", m.label);
+            c.set("model_file", m.file);
+            c.set("changes", std::move(changes));
+            hub_->emit("xray.tensors.changed", std::move(c), Stream::main, m.si.model_instance_id);
+        }
+    }
+
+    if (have_counters_) {
+        Json p = Json::object();
+        p.set("pid", probe_->info().pid);
+        p.set("page_faults", static_cast<unsigned long long>(fault_delta));
+        p.set("page_faults_total", static_cast<unsigned long long>(counters_.page_faults));
+        p.set("working_set_bytes", static_cast<unsigned long long>(counters_.working_set));
+        p.set("peak_working_set_bytes", static_cast<unsigned long long>(counters_.peak_working_set));
+        p.set("private_bytes", static_cast<unsigned long long>(counters_.private_bytes));
+        p.set("pagefile_bytes", static_cast<unsigned long long>(counters_.pagefile_bytes));
+        hub_->emit("xray.process.sample", std::move(p), Stream::samples);
+    }
+    if (gpu_.available) {
+        Json gj = Json::object();
+        gj.set("pid", probe_->info().pid);
+        Json ad = Json::array();
+        for (const auto& a : gpu_.adapters) {
+            if (ad.items().size() >= 16) break;
+            Json j = Json::object();
+            j.set("luid", a.luid);
+            j.set("name", a.name);
+            j.set("dedicated_total_bytes", static_cast<unsigned long long>(a.dedicated_total));
+            j.set("process_dedicated_bytes", static_cast<unsigned long long>(a.process_dedicated));
+            j.set("process_shared_bytes", static_cast<unsigned long long>(a.process_shared));
+            ad.push(std::move(j));
+        }
+        gj.set("adapters", std::move(ad));
+        Json en = Json::array();
+        for (const auto& e : gpu_.engines) {
+            if (en.items().size() >= 32) break;
+            Json j = Json::object();
+            j.set("luid", e.adapter);
+            j.set("engine", e.engine);
+            j.set("utilization", r4(e.utilization));
+            en.push(std::move(j));
+        }
+        gj.set("engines", std::move(en));
+        hub_->emit("xray.gpu.sample", std::move(gj), Stream::samples);
+    }
+}
+
+bool Collector::tick() {
+    std::lock_guard<std::mutex> l(mu_);
+    if (exited_) return false;
+    if (!probe_->alive()) {
+        exited_ = true;
+        if (hub_) {
+            Json a = Json::object();
+            a.set("pid", probe_->info().pid);
+            hub_->emit("xray.process.exited", std::move(a));
+        }
+        return false;
+    }
+    ++ticks_;
+    attach_new_models(probe_->mapped_files());
+    for (auto& [base, m] : models_) measure(m);
+    if (tracer_) charge_faults(tracer_->drain());
+    ProcessCounters c;
+    std::uint64_t delta = 0;
+    if (probe_->counters(c)) {
+        delta = have_counters_ && c.page_faults >= counters_.page_faults ? c.page_faults - counters_.page_faults : 0;
+        counters_ = c;
+        have_counters_ = true;
+    }
+    gpu_ = probe_->gpu();
+    emit_samples(delta);
+    return true;
+}
+
+std::vector<ModelState> Collector::models() const {
+    std::lock_guard<std::mutex> l(mu_);
+    std::vector<ModelState> out;
+    for (const auto& [b, m] : models_) out.push_back(m);
+    return out;
+}
+
+ProcessCounters Collector::counters() const {
+    std::lock_guard<std::mutex> l(mu_);
+    return counters_;
+}
+
+GpuSample Collector::gpu() const {
+    std::lock_guard<std::mutex> l(mu_);
+    return gpu_;
+}
+
+Json Collector::health() const {
+    std::lock_guard<std::mutex> l(mu_);
+    Json h = Json::object();
+    h.set("status", exited_ ? "target_exited" : "ready");
+    h.set("schema", "sonder.xray.health/1");
+    h.set("platform", platform_name());
+    Json t = Json::object();
+    t.set("pid", probe_->info().pid);
+    t.set("name", probe_->info().name);
+    h.set("target", t);
+    h.set("hard_fault_tracing", fault_status_);
+    h.set("si_linked", !si_instance_id_.empty());
+    Json ms = Json::array();
+    for (const auto& [b, m] : models_) {
+        Json j = Json::object();
+        j.set("model", m.label);
+        j.set("model_file", m.file);
+        j.set("si_model", m.si.model.empty() ? Json() : Json(m.si.model));
+        j.set("resident_ratio", r4(m.total_pages ? static_cast<double>(m.resident_pages) / m.total_pages : 0));
+        ms.push(std::move(j));
+    }
+    h.set("models", ms);
+    h.set("ticks", static_cast<unsigned long long>(ticks_));
+    return h;
+}
+
+Json Collector::models_json() const {
+    std::lock_guard<std::mutex> l(mu_);
+    Json out = Json::object();
+    out.set("schema", "sonder.xray.models/1");
+    out.set("page_size", static_cast<unsigned long long>(probe_->info().page_size));
+    Json arr = Json::array();
+    for (const auto& [b, m] : models_) {
+        Json j = Json::object();
+        j.set("model", m.label);
+        j.set("model_file", m.file);
+        j.set("architecture", m.gguf.architecture);
+        j.set("layer_count", m.gguf.layer_count);
+        j.set("file_bytes", static_cast<unsigned long long>(m.gguf.file_bytes));
+        Json ts = Json::array();
+        for (std::size_t i = 0; i < m.tensors.size(); ++i) {
+            const auto& t = m.gguf.tensors[i];
+            const auto& st = m.tensors[i];
+            Json tj = Json::object();
+            tj.set("name", t.name);
+            tj.set("layer", t.layer);
+            tj.set("group", t.group);
+            tj.set("type", ggml_type_name(t.ggml_type));
+            tj.set("offset", static_cast<unsigned long long>(t.file_offset));
+            tj.set("bytes", static_cast<unsigned long long>(t.bytes));
+            tj.set("resident_ratio", r4(st.ratio()));
+            tj.set("large_page_ratio", r4(st.pages ? static_cast<double>(st.large) / st.pages : 0));
+            tj.set("locked_ratio", r4(st.pages ? static_cast<double>(st.locked) / st.pages : 0));
+            tj.set("hard_faults", static_cast<unsigned long long>(st.faults));
+            tj.set("hard_fault_bytes", static_cast<unsigned long long>(st.fault_bytes));
+            ts.push(std::move(tj));
+        }
+        j.set("tensors", std::move(ts));
+        arr.push(std::move(j));
+    }
+    out.set("models", std::move(arr));
+    return out;
+}
+
+}  // namespace xray

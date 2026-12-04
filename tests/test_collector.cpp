@@ -1,0 +1,283 @@
+#include <cstdio>
+#include <cstring>
+
+#include "check.hpp"
+#include "collector.hpp"
+#include "gguf_writer.hpp"
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+using namespace xray;
+
+namespace {
+
+constexpr std::uint64_t kMiB = 1 << 20;
+
+std::vector<testgguf::T> three_layers() {
+    // 1 MiB per tensor (F32 256x1024), 64 KiB aligned, so fault-around on one
+    // tensor does not reach the far ones.
+    return {
+        {"blk.0.attn_q.weight", {256, 1024}, 0, kMiB},
+        {"blk.1.ffn_up.weight", {256, 1024}, 0, kMiB},
+        {"blk.2.ffn_down.weight", {256, 1024}, 0, kMiB},
+    };
+}
+
+std::uint32_t self_pid() {
+#if defined(_WIN32)
+    return GetCurrentProcessId();
+#else
+    return static_cast<std::uint32_t>(getpid());
+#endif
+}
+
+// Maps a file read-only like llama.cpp does.
+struct Mapping {
+    const unsigned char* p = nullptr;
+    std::size_t n = 0;
+#if defined(_WIN32)
+    HANDLE file = INVALID_HANDLE_VALUE, map = nullptr;
+#endif
+    bool open(const std::string& path) {
+#if defined(_WIN32)
+        file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER sz;
+        GetFileSizeEx(file, &sz);
+        n = static_cast<std::size_t>(sz.QuadPart);
+        map = CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!map) return false;
+        p = static_cast<const unsigned char*>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0));
+        return p != nullptr;
+#else
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) return false;
+        n = static_cast<std::size_t>(lseek(fd, 0, SEEK_END));
+        void* m = mmap(nullptr, n, PROT_READ, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (m == MAP_FAILED) return false;
+        p = static_cast<const unsigned char*>(m);
+        return true;
+#endif
+    }
+    ~Mapping() {
+#if defined(_WIN32)
+        if (p) UnmapViewOfFile(p);
+        if (map) CloseHandle(map);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+#else
+        if (p) munmap(const_cast<unsigned char*>(p), n);
+#endif
+    }
+};
+
+// A probe with a fixed mapping and scripted residency, for logic tests.
+class FakeProbe final : public Probe {
+public:
+    ProcessInfo pi;
+    std::vector<MappedFile> views;
+    std::vector<std::uint8_t> flags;  // per page of views[0]
+    bool live = true;
+    std::uint64_t faults = 0;
+    FakeProbe() {
+        pi.pid = 4242;
+        pi.name = "fake.exe";
+        pi.page_size = 4096;
+    }
+    const ProcessInfo& info() const override { return pi; }
+    bool alive() override { return live; }
+    std::vector<MappedFile> mapped_files() override { return views; }
+    bool query_pages(std::uint64_t base, std::uint64_t bytes, PageMap& pm, std::string&) override {
+        pm.base = base;
+        pm.page_size = 4096;
+        pm.flags.assign((bytes + 4095) / 4096, 0);
+        pm.node.assign(pm.flags.size(), 0);
+        for (std::size_t i = 0; i < pm.flags.size() && i < flags.size(); ++i) pm.flags[i] = flags[i];
+        return true;
+    }
+    bool counters(ProcessCounters& c) override {
+        c.page_faults = faults;
+        c.working_set = 123 * kMiB;
+        return true;
+    }
+    GpuSample gpu() override { return {}; }
+};
+
+class FakeTracer final : public FaultTracer {
+public:
+    std::vector<HardFault> next;
+    std::vector<HardFault> drain() override {
+        std::vector<HardFault> o;
+        o.swap(next);
+        return o;
+    }
+    std::uint64_t dropped() const override { return 0; }
+};
+
+std::vector<Json> drain_events(TelemetryHub& hub, Cursor& c) {
+    std::vector<Json> out;
+    for (const auto& e : hub.next(c, 0).events) out.push_back(*Json::parse(e.line));
+    return out;
+}
+
+const Json* find(const std::vector<Json>& evs, const std::string& type) {
+    for (const auto& e : evs)
+        if (e.get("event_type")->str() == type) return &e;
+    return nullptr;
+}
+
+}  // namespace
+
+TEST("collector: live residency of a real file mapping in this process") {
+    const std::string path = "xray_collector_live.gguf";
+    const auto data = testgguf::build(three_layers(), 65536);
+    REQUIRE(testgguf::write(path, data));
+    {
+        Mapping map;
+        REQUIRE(map.open(path));
+        std::string err;
+        auto probe = open_probe(self_pid(), err);
+        REQUIRE(probe != nullptr);
+
+        // The mapping is visible as a .gguf view.
+        bool found = false;
+        for (const auto& v : probe->mapped_files())
+            if (v.base == reinterpret_cast<std::uint64_t>(map.p) && v.path.find("xray_collector_live.gguf") != std::string::npos)
+                found = true;
+        CHECK(found);
+
+        GgufError gerr;
+        auto g = parse_gguf(data.data(), data.size(), data.size(), gerr);
+        REQUIRE(g.has_value());
+        // Touch every page of layer 0 only.
+        volatile unsigned sum = 0;
+        const auto& t0 = g->tensors[0];
+        for (std::uint64_t o = t0.file_offset; o < t0.file_offset + t0.bytes; o += 4096) sum += map.p[o];
+        (void)sum;
+
+        TelemetryHub hub(make_identity("test"), 256);
+        Cursor cur = hub.subscribe("", false);
+        CollectorOptions opts;
+        opts.min_model_bytes = 0;
+        Collector c(std::move(probe), &hub, opts);
+        REQUIRE(c.tick());
+        const auto models = c.models();
+        REQUIRE(models.size() == 1);
+        const auto& m = models[0];
+        CHECK_EQ(m.gguf.layer_count, 3);
+        CHECK(m.tensors[0].ratio() > 0.99);
+        CHECK(m.tensors[2].ratio() < 0.2);
+        auto evs = drain_events(hub, cur);
+        CHECK(find(evs, "xray.attached") != nullptr);
+        const Json* mapped = find(evs, "xray.model.mapped");
+        REQUIRE(mapped);
+        CHECK_EQ(mapped->get("attributes")->get("model_file")->str(), std::string("xray_collector_live.gguf"));
+        const Json* res = find(evs, "xray.residency.sample");
+        REQUIRE(res);
+        const Json* layers = res->get("attributes")->get("layers");
+        REQUIRE(layers && layers->items().size() == 3);
+        CHECK(layers->items()[0].as_double() > 0.99);
+        CHECK(layers->items()[2].as_double() < 0.2);
+        CHECK(find(evs, "xray.process.sample") != nullptr);
+    }
+    std::remove(path.c_str());
+}
+
+TEST("collector: change events, fault charging, unmap and exit") {
+    const std::string path = "xray_collector_fake.gguf";
+    const auto data = testgguf::build(three_layers(), 65536);
+    REQUIRE(testgguf::write(path, data));
+    GgufError gerr;
+    auto g = parse_gguf(data.data(), data.size(), data.size(), gerr);
+    REQUIRE(g.has_value());
+
+    auto fake = std::make_unique<FakeProbe>();
+    FakeProbe* fp = fake.get();
+    const std::uint64_t base = 0x7f0000000000ull;
+    fp->views.push_back({path, base, data.size(), 0});
+    fp->flags.assign((data.size() + 4095) / 4096, 0);
+
+    TelemetryHub hub(make_identity("test"), 1024);
+    Cursor cur = hub.subscribe("", false);
+    CollectorOptions opts;
+    opts.min_model_bytes = 0;
+    Collector c(std::move(fake), &hub, opts);
+    auto tracer = std::make_unique<FakeTracer>();
+    FakeTracer* ft = tracer.get();
+    c.set_fault_tracer(std::move(tracer), "on");
+    c.set_si_links({{path, "qwen-coder", "mi-77"}}, "tel-1");
+    REQUIRE(c.tick());
+    auto evs = drain_events(hub, cur);
+    const Json* mapped = find(evs, "xray.model.mapped");
+    REQUIRE(mapped);
+    CHECK_EQ(mapped->get("model_instance_id")->str(), std::string("mi-77"));
+    CHECK_EQ(mapped->get("attributes")->get("si_model")->str(), std::string("qwen-coder"));
+    CHECK(find(evs, "xray.tensors.changed") == nullptr);  // first tick is the baseline
+
+    // Layer 1 becomes resident; two hard faults land in it, one outside any model.
+    const auto& t1 = g->tensors[1];
+    for (std::uint64_t o = t1.file_offset; o < t1.file_offset + t1.bytes; o += 4096) fp->flags[o / 4096] = kResident;
+    ft->next = {{base + t1.file_offset + 10, 32768}, {base + t1.file_offset + 70000, 4096}, {0x1000, 4096}};
+    fp->faults = 500;
+    REQUIRE(c.tick());
+    evs = drain_events(hub, cur);
+    const Json* changed = find(evs, "xray.tensors.changed");
+    REQUIRE(changed);
+    const auto& ch = changed->get("attributes")->get("changes")->items();
+    REQUIRE(ch.size() == 1);
+    CHECK_EQ(ch[0].get("tensor")->str(), std::string("blk.1.ffn_up.weight"));
+    CHECK(ch[0].get("to")->as_double() > 0.99);
+    const Json* faults = find(evs, "xray.faults.sample");
+    REQUIRE(faults);
+    CHECK_EQ(faults->get("attributes")->get("hard_faults")->as_int(), 2);
+    CHECK_EQ(faults->get("attributes")->get("hard_fault_bytes")->as_int(), 36864);
+    CHECK_EQ(faults->get("attributes")->get("layers_total")->items()[1].as_int(), 2);
+    CHECK_EQ(faults->get("attributes")->get("groups_total")->get("ffn")->as_int(), 2);
+    const Json* proc = find(evs, "xray.process.sample");
+    REQUIRE(proc);
+    CHECK_EQ(proc->get("attributes")->get("page_faults")->as_int(), 500);
+
+    auto models_json = c.models_json();
+    const auto& ts = models_json.get("models")->items()[0].get("tensors")->items();
+    CHECK_EQ(ts[1].get("hard_faults")->as_int(), 2);
+
+    fp->views.clear();
+    REQUIRE(c.tick());
+    evs = drain_events(hub, cur);
+    CHECK(find(evs, "xray.model.unmapped") != nullptr);
+
+    fp->live = false;
+    CHECK(!c.tick());
+    evs = drain_events(hub, cur);
+    CHECK(find(evs, "xray.process.exited") != nullptr);
+    std::remove(path.c_str());
+}
+
+TEST("collector: unreadable .gguf views are reported once") {
+    const std::string path = "xray_not_a_model.gguf";
+    REQUIRE(testgguf::write(path, std::vector<unsigned char>(8192, 0x11)));
+    auto fake = std::make_unique<FakeProbe>();
+    fake->views.push_back({path, 0x10000, 8192, 0});
+    TelemetryHub hub(make_identity("test"), 64);
+    Cursor cur = hub.subscribe("", false);
+    CollectorOptions opts;
+    opts.min_model_bytes = 0;
+    Collector c(std::move(fake), &hub, opts);
+    c.tick();
+    c.tick();
+    int n = 0;
+    for (const auto& e : drain_events(hub, cur))
+        if (e.get("event_type")->str() == "xray.model.unreadable") ++n;
+    CHECK_EQ(n, 1);
+    std::remove(path.c_str());
+}
