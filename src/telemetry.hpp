@@ -50,6 +50,9 @@ public:
 
     const Identity& identity() const { return id_; }
 
+    // Events retained per stream (the ring size a late subscriber is replayed from).
+    std::size_t capacity() const { return cap_; }
+
     struct Window {
         std::size_t retained = 0;
         std::optional<std::uint64_t> oldest;

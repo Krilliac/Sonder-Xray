@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <string>
 
 namespace xray {
 namespace {
@@ -14,6 +15,9 @@ constexpr std::uint64_t kMaxString = 1ull << 20;      // 1 MiB per string
 constexpr std::uint64_t kMaxTensors = 1ull << 20;
 constexpr std::uint64_t kMaxKv = 1ull << 20;
 constexpr std::uint32_t kMaxDims = 8;
+// The GGUF spec says 64; X-ray accepts up to 256 so that a name always fits the
+// Observatory's string limit in the events that carry it.
+constexpr std::uint64_t kMaxTensorName = 256;
 
 class Source {
 public:
@@ -74,11 +78,16 @@ bool rd(Source& s, T& v) {
     return s.read(&v, sizeof(T));  // GGUF is little-endian; so are x86-64 and arm64 hosts
 }
 
+// Reads n bytes of string body; the caller has checked n against its limit.
+bool rd_string_body(Source& s, std::uint64_t n, std::string& out) {
+    out.resize(static_cast<std::size_t>(n));
+    return n == 0 || s.read(out.data(), static_cast<std::size_t>(n));
+}
+
 bool rd_string(Source& s, std::string& out) {
     std::uint64_t n = 0;
     if (!rd(s, n) || n > kMaxString) return false;
-    out.resize(static_cast<std::size_t>(n));
-    return n == 0 || s.read(out.data(), static_cast<std::size_t>(n));
+    return rd_string_body(s, n, out);
 }
 
 std::uint64_t scalar_size(std::uint32_t t) {
@@ -170,7 +179,14 @@ bool parse(Source& s, std::uint64_t file_bytes, GgufModel& m, GgufError& err) {
     for (std::uint64_t i = 0; i < n_tensors; ++i) {
         GgufTensor t;
         std::uint32_t nd = 0;
-        if (!rd_string(s, t.name) || !rd(s, nd) || nd == 0 || nd > kMaxDims) return fail(err, "bad tensor info");
+        std::uint64_t name_len = 0;
+        if (!rd(s, name_len)) return fail(err, "bad tensor info");
+        // Checked against the declared length before anything is allocated or read.
+        if (name_len > kMaxTensorName)
+            return fail(err, "tensor name is " + std::to_string(name_len) + " bytes; the limit is " +
+                                 std::to_string(kMaxTensorName) + " bytes");
+        if (!rd_string_body(s, name_len, t.name)) return fail(err, "bad tensor info");
+        if (!rd(s, nd) || nd == 0 || nd > kMaxDims) return fail(err, "bad tensor info");
         t.dims.resize(nd);
         for (auto& d : t.dims)
             if (!rd(s, d)) return fail(err, "bad tensor info");

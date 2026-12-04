@@ -77,11 +77,36 @@ sonder-xray attach --pid 12345 --once
 sonder-xray gguf D:\models\qwen2.5-coder-7b-q4_k_m.gguf
 ```
 
-Options: `--interval MS` (default 1000), `--listen HOST:PORT`, `--no-serve`,
+Options: `--interval MS` (default 1000), `--table-interval S` (default 60; how
+often the per-tensor table is re-sent; a plain decimal number such as `60`,
+`0.5` or `1e2`; 0 = no timed re-send, a value between 0 and 1 counts as 1; a
+model's table is also re-sent once half of the main event ring, counting every
+main-stream event, has been emitted since its last table began, with any `S`,
+so a late subscriber's replay holds a complete table within the bound described
+in [docs/EVENTS.md](docs/EVENTS.md); beyond that bound a table can be re-sent
+every tick; with `0` on a quiet system a subscriber that joins with
+`since=now` gets no table until main-stream traffic triggers that rule; there
+is no `xray.tensors.changed` for that model in the tick that sends its table;
+with `--hard-faults` the per-tensor fault totals ride in the table rows, and
+`xray.faults.tensors` carries only the tensors whose totals rose),
+`--listen HOST:PORT`, `--no-serve`,
 `--token-file PATH` (required for a non-loopback `--listen`),
 `--cors-origin ORIGIN` (repeatable; the Observatory dev, preview and Tauri
 origins are allowed by default), `--si-token-file PATH`, `--duration S`,
 `--quiet`, `--ascii`.
+
+Every event about a mapping carries `mapping`, a number unique within one X-ray
+run that identifies one view of one file (a re-map gets a new one;
+`xray.model.unreadable` names no mapping and has none). Two models can share
+a file name, so consumers key a model on the producer instance plus `mapping`.
+
+With `--hard-faults`, faults are counted by the time they happened, from the
+moment X-ray first sees a mapping. ETW delivers them up to about a second late;
+a late fault still counts for its mapping while that mapping is at its address.
+If the view went away in the meantime the fault is not counted: when another
+view replaced it at the same address the fault is not charged to that view and
+`xray.faults.sample` counts it in `dropped_before_seen`; when nothing is mapped
+at the address any more it is ignored and not counted there.
 
 The console view shows one shaded cell per layer (cold, under 25%, under
 50%, under 90%, resident), the residency of each tensor group (attention,

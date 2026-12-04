@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -23,7 +24,7 @@
 #include "telemetry.hpp"
 
 #ifndef XRAY_VERSION
-#define XRAY_VERSION "0.1.0"
+#define XRAY_VERSION "0.2.0"
 #endif
 
 using namespace xray;
@@ -50,6 +51,12 @@ const char* kUsage =
     "\n"
     "Options:\n"
     "  --interval MS           sample period (default 1000, minimum 100)\n"
+    "  --table-interval S      resend the per-tensor table (xray.model.tensors) every S seconds\n"
+    "                          (default 60; 0 = no timed resend; a value between 0 and 1 counts\n"
+    "                          as 1; a plain decimal number such as 60, 0.5 or 1e2). A model's\n"
+    "                          table is also resent once half of the main event ring (4096\n"
+    "                          events, of any kind) has been emitted since its last table\n"
+    "                          began, with any S\n"
     "  --listen HOST:PORT      producer address (default 127.0.0.1:11439)\n"
     "  --no-serve              do not serve telemetry\n"
     "  --token-file PATH       require this bearer token on every request\n"
@@ -130,8 +137,45 @@ struct AttachArgs {
     std::string listen = "127.0.0.1:11439";
     bool serve = true, hard_faults = false, once = false, quiet = false, ascii = false;
     double duration_s = 0;
+    double table_interval_s = 60.0;
     std::vector<std::string> origins;
 };
+
+// The whole argument must be a plain decimal number: digits, an optional fraction
+// (".digits") and an optional exponent ("e" or "E", an optional sign, digits). No
+// sign, spaces, hex, nan or inf. A value that overflows, or that underflows to 0
+// from non-zero digits (1e-400), is refused. 0 stays 0 (no timed re-send); anything
+// between 0 and 1 is raised to 1 second.
+bool parse_table_interval(const std::string& s, double& out) {
+    const std::size_t n = s.size();
+    std::size_t i = 0;
+    auto digits = [&]() {
+        const std::size_t start = i;
+        while (i < n && s[i] >= '0' && s[i] <= '9') ++i;
+        return i > start;
+    };
+    if (!digits()) return false;
+    if (i < n && s[i] == '.') {
+        ++i;
+        if (!digits()) return false;
+    }
+    const std::size_t mantissa_end = i;
+    if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+        ++i;
+        if (i < n && (s[i] == '+' || s[i] == '-')) ++i;
+        if (!digits()) return false;
+    }
+    if (i != n) return false;
+    bool nonzero = false;
+    for (std::size_t k = 0; k < mantissa_end; ++k)
+        if (s[k] >= '1' && s[k] <= '9') nonzero = true;
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    if (end != s.c_str() + n || !std::isfinite(v)) return false;  // overflow gives HUGE_VAL
+    if (v == 0.0 && nonzero) return false;                        // underflowed to 0
+    out = v == 0.0 ? 0.0 : std::max(1.0, v);
+    return true;
+}
 
 bool parse_attach(int argc, char** argv, AttachArgs& a) {
     for (int i = 2; i < argc; ++i) {
@@ -150,6 +194,13 @@ bool parse_attach(int argc, char** argv, AttachArgs& a) {
         else if (k == "--si-token-file") a.si_token = read_token(val());
         else if (k == "--token-file") a.token = read_token(val());
         else if (k == "--interval") a.interval_ms = std::max(100, std::atoi(val().c_str()));
+        else if (k == "--table-interval") {
+            const std::string v = val();
+            if (!parse_table_interval(v, a.table_interval_s)) {
+                std::fprintf(stderr, "--table-interval wants a number of seconds, 0 or more (got \"%s\")\n", v.c_str());
+                return false;
+            }
+        }
         else if (k == "--listen") a.listen = val();
         else if (k == "--no-serve") a.serve = false;
         else if (k == "--cors-origin") a.origins.push_back(val());
@@ -216,7 +267,9 @@ int cmd_attach(int argc, char** argv) {
     }
 
     TelemetryHub hub(make_identity(XRAY_VERSION), 8192);
-    Collector collector(std::move(probe), &hub);
+    CollectorOptions copts;
+    copts.table_interval_s = a.table_interval_s;
+    Collector collector(std::move(probe), &hub, copts);
     if (!si.models.empty() || !si.instance_id.empty()) collector.set_si_links(si.models, si.instance_id);
     if (a.hard_faults) {
         auto tracer = start_fault_tracer(pid, err);

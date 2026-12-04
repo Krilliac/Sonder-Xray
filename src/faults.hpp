@@ -14,14 +14,20 @@ namespace xray {
 struct HardFault {
     std::uint64_t address = 0;  // faulting virtual address in the target
     std::uint32_t bytes = 0;    // bytes read from disk for this fault
+    std::uint64_t time_ns = 0;  // when the fault happened, on the tracer's own clock (see now_ns())
 };
 
 class FaultTracer {
 public:
     virtual ~FaultTracer() = default;
     // Faults recorded since the previous call (bounded; overflow counted in dropped()).
+    // Delivery can lag the fault itself (Windows: the ETW session flushes about once a
+    // second), so a fault may arrive one call later than the interval it happened in;
+    // its time_ns says when it happened.
     virtual std::vector<HardFault> drain() = 0;
     virtual std::uint64_t dropped() const = 0;
+    // The current time on the clock that stamps HardFault::time_ns (monotonic, ns).
+    virtual std::uint64_t now_ns() const = 0;
 };
 
 // Returns null with err set when tracing is unavailable (not elevated, not Windows).

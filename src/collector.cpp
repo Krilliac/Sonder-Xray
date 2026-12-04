@@ -19,6 +19,14 @@ bool ends_with_gguf(const std::string& p) {
     return tail == ".gguf";
 }
 
+// The key fields of every event about one mapping: `model` and `model_file` name the file,
+// `mapping` tells two mappings of the same name apart (consumers key on it).
+void set_model_key(Json& a, const ModelState& m) {
+    a.set("model", m.label);
+    a.set("model_file", m.file);
+    a.set("mapping", static_cast<unsigned long long>(m.mapping));
+}
+
 std::size_t layer_bucket(int layer_count) {
     if (layer_count <= static_cast<int>(kMaxLayersPerEvent)) return 1;
     return (static_cast<std::size_t>(layer_count) + kMaxLayersPerEvent - 1) / kMaxLayersPerEvent;
@@ -40,27 +48,57 @@ std::string path_stem(const std::string& p) {
 Collector::Collector(std::unique_ptr<Probe> probe, TelemetryHub* hub, CollectorOptions opts)
     : probe_(std::move(probe)), hub_(hub), opts_(opts) {
     if (hub_) {
-        const auto& pi = probe_->info();
-        Json a = Json::object();
-        a.set("pid", pi.pid);
-        a.set("process_name", pi.name);
-        a.set("platform", platform_name());
-        a.set("page_size", static_cast<unsigned long long>(pi.page_size));
-        a.set("large_page_minimum", static_cast<unsigned long long>(pi.large_page_minimum));
-        hub_->emit("xray.attached", std::move(a));
+        state_start_ = hub_->window(Stream::main).next;
+        hub_->emit("xray.attached", attached_attributes());
     }
+}
+
+// The first send and every re-send of xray.attached / xray.fault_tracing are built here,
+// so a repeat always carries the same attributes as the original.
+Json Collector::attached_attributes() const {
+    const auto& pi = probe_->info();
+    Json a = Json::object();
+    a.set("pid", pi.pid);
+    a.set("process_name", pi.name);
+    a.set("platform", platform_name());
+    a.set("page_size", static_cast<unsigned long long>(pi.page_size));
+    a.set("large_page_minimum", static_cast<unsigned long long>(pi.large_page_minimum));
+    return a;
+}
+
+Json Collector::fault_tracing_attributes() const {
+    Json a = Json::object();
+    a.set("pid", probe_->info().pid);
+    a.set("hard_fault_tracing", fault_status_);
+    return a;
+}
+
+// Process state rides only in xray.attached and xray.fault_tracing, so they are repeated
+// under the tables' ring rule (see emit_table) as if they were a two-part table: once
+// half the main ring has gone by since they were last sent, both go out again at the
+// start of the tick. xray.model.mapped is never repeated: consumers reset on it, and
+// the model facts ride in every table part instead.
+void Collector::resend_state_if_due() {
+    if (!hub_) return;
+    const std::uint64_t next = hub_->window(Stream::main).next;
+    const std::uint64_t half = std::max<std::uint64_t>(1, static_cast<std::uint64_t>(hub_->capacity() / 2));
+    if (next - state_start_ < half) return;
+    state_start_ = next;
+    hub_->emit("xray.attached", attached_attributes());
+    if (tracing_announced_) hub_->emit("xray.fault_tracing", fault_tracing_attributes());
 }
 
 void Collector::set_fault_tracer(std::unique_ptr<FaultTracer> t, const std::string& status) {
     std::lock_guard<std::mutex> l(mu_);
     tracer_ = std::move(t);
     fault_status_ = status;
-    if (hub_) {
-        Json a = Json::object();
-        a.set("pid", probe_->info().pid);
-        a.set("hard_fault_tracing", status);
-        hub_->emit("xray.fault_tracing", std::move(a));
+    // Mappings seen before the tracer existed count faults from now on, on its clock.
+    if (tracer_) {
+        const std::uint64_t now = tracer_->now_ns();
+        for (auto& [base, m] : models_) m.seen_ns = now;
     }
+    tracing_announced_ = true;
+    if (hub_) hub_->emit("xray.fault_tracing", fault_tracing_attributes());
 }
 
 void Collector::set_si_links(std::vector<SiModelLink> links, const std::string& si_instance_id) {
@@ -85,8 +123,7 @@ std::string Collector::fault_status() const {
 void Collector::emit_model(const ModelState& m, const char* type) {
     if (!hub_) return;
     Json a = Json::object();
-    a.set("model", m.label);
-    a.set("model_file", m.file);
+    set_model_key(a, m);
     a.set("pid", probe_->info().pid);
     a.set("file_bytes", static_cast<unsigned long long>(m.gguf.file_bytes));
     a.set("view_bytes", static_cast<unsigned long long>(m.view.bytes));
@@ -106,13 +143,23 @@ void Collector::emit_model(const ModelState& m, const char* type) {
 }
 
 void Collector::attach_new_models(const std::vector<MappedFile>& views) {
+    // Read after `views` was taken, so a view that replaced another at the same base was
+    // already in place when this clock value was read: a fault stamped earlier cannot be
+    // one of the new view's.
+    const std::uint64_t seen_ns = tracer_ ? tracer_->now_ns() : 0;
     std::map<std::uint64_t, bool> seen;
     for (const auto& v : views) {
         if (!ends_with_gguf(v.path) || v.bytes < opts_.min_model_bytes) continue;
         seen[v.base] = true;
-        if (models_.count(v.base)) {
-            models_[v.base].view.bytes = v.bytes;
-            continue;
+        const auto known = models_.find(v.base);
+        if (known != models_.end()) {
+            if (known->second.view.path == v.path && known->second.view.file_offset == v.file_offset) {
+                known->second.view.bytes = v.bytes;
+                continue;
+            }
+            // A different file (or another part of one) at the same address is a new mapping.
+            emit_model(known->second, "xray.model.unmapped");
+            models_.erase(known);
         }
         GgufError err;
         auto g = read_gguf(v.path, err);
@@ -133,8 +180,11 @@ void Collector::attach_new_models(const std::vector<MappedFile>& views) {
         m.gguf = std::move(*g);
         m.label = path_stem(v.path);
         m.file = path_basename(v.path);
+        m.mapping = next_mapping_++;
+        m.seen_ns = seen_ns;
         m.tensors.resize(m.gguf.tensors.size());
-        m.last_ratio.assign(m.gguf.tensors.size(), -1.0);
+        m.last_ratio.assign(m.gguf.tensors.size(), 0.0);  // overwritten by the first table before any change scan
+        m.fault_reported.assign(m.gguf.tensors.size(), 0);
         for (const auto& s : si_links_)
             if (!s.file.empty() && s.file == m.file) m.si = s;
         emit_model(m, "xray.model.mapped");
@@ -157,6 +207,7 @@ void Collector::measure(ModelState& m) {
     std::string err;
     if (span == 0 || !probe_->query_pages(m.view.base, span, pm, err)) return;
     const std::uint64_t ps = pm.page_size;
+    m.measured = true;
     m.numa_pages.clear();
     m.resident_pages = m.large_pages = m.locked_pages = m.shared_pages = 0;
     m.total_pages = pm.flags.size();
@@ -197,6 +248,12 @@ void Collector::charge_faults(const std::vector<HardFault>& faults) {
         --it;
         auto& m = it->second;
         if (f.address >= m.view.base + m.view.bytes) continue;
+        // Delivery can lag: a fault from before this mapping was first seen belongs to an
+        // earlier mapping at this address (or to a time X-ray did not watch), not to this one.
+        if (f.time_ns < m.seen_ns) {
+            ++dropped_unseen_;
+            continue;
+        }
         ++m.faults_tick;
         m.fault_bytes_tick += f.bytes;
         ++m.faults_total;
@@ -211,6 +268,177 @@ void Collector::charge_faults(const std::vector<HardFault>& faults) {
         auto& st = m.tensors[static_cast<std::size_t>(ti - ts.begin())];
         ++st.faults;
         st.fault_bytes += f.bytes;
+    }
+}
+
+std::uint64_t Collector::now_ns() const { return opts_.clock_ns ? opts_.clock_ns() : mono_ns(); }
+
+// xray.model.tensors: the tensor table with current residency (and, while a fault
+// tracer is attached, each tensor's cumulative fault totals) plus the model facts a
+// late subscriber would otherwise only find in xray.model.mapped, in chunks. Sent
+// after the first measurement of a mapping, again every table_interval_s (0 = no
+// timed re-send; a clock that went backwards counts as elapsed), and by the ring rule.
+// A keyframe also resets the change baseline. Must run after charge_faults in the
+// tick so the rows carry this tick's totals. Returns true when it sent one.
+//
+// Ring rule: due when next - table_start >= C/2 (C = per-stream ring capacity),
+// counting every main event of any kind and any model. Why the ring then always holds
+// a complete table of this model: the rule is checked once per tick per model. If a
+// check fails, at most C/2 - 1 events have gone by since the table's first part; by
+// the next check at most C/2 - 1 + E have, where E is every main event emitted between
+// two consecutive checks of this model (one tick's worth: all tables, fault and change
+// events, lifecycle and state events). The new table completes P_m (its part count)
+// events later, while the old first part is still retained as long as
+// C/2 - 1 + E + P_m <= C. So the invariant holds while E + P_m <= C/2 + 1. Other
+// models' tables bring a re-key forward at most once per C/2 events, so there is no
+// per-tick cascade unless one tick alone exceeds the bound. Outside the bound a replay
+// may hold only an incomplete table: the consumer gets "unknown", never a wrong value.
+bool Collector::emit_table(ModelState& m) {
+    const std::size_t n = m.gguf.tensors.size();
+    if (!hub_ || !m.measured || n == 0) return false;
+    const std::uint64_t now = now_ns();
+    const std::uint64_t main_next = hub_->window(Stream::main).next;
+    if (m.table_seq > 0) {
+        bool due = false;
+        if (opts_.table_interval_s > 0) {
+            // Kept explicitly: unsigned wrap of now - table_sent_ns is about 1.8e19 ns, which
+            // is not "due" for an interval above that (the option has no upper bound).
+            if (now < m.table_sent_ns) due = true;
+            else if (static_cast<double>(now - m.table_sent_ns) >= opts_.table_interval_s * 1e9) due = true;
+        }
+        const std::uint64_t half = std::max<std::uint64_t>(1, static_cast<std::uint64_t>(hub_->capacity() / 2));
+        if (!due && main_next - m.table_start >= half) due = true;
+        if (!due) return false;
+    }
+    ++m.table_seq;
+    m.table_sent_ns = now;
+    m.table_start = main_next;  // nothing is emitted between this read and the first part
+    const bool traced = tracer_ != nullptr;  // absent fields mean "not traced", not 0
+    const std::size_t per = std::max<std::size_t>(1, opts_.max_table_tensors_per_event);
+    const std::size_t parts = (n + per - 1) / per;
+    for (std::size_t part = 0; part < parts; ++part) {
+        const std::size_t first = part * per;
+        const std::size_t last = std::min(n, first + per);
+        Json arr = Json::array();
+        for (std::size_t i = first; i < last; ++i) {
+            const auto& t = m.gguf.tensors[i];
+            const auto& st = m.tensors[i];
+            Json tj = Json::object();
+            tj.set("tensor", t.name);
+            tj.set("layer", t.layer);
+            tj.set("group", t.group);
+            tj.set("type", ggml_type_name(t.ggml_type));
+            tj.set("bytes", static_cast<unsigned long long>(t.bytes));
+            const double reported = r4(st.ratio());
+            tj.set("resident_ratio", reported);
+            m.last_ratio[i] = reported;  // the consumer now holds this value: later changes are relative to it
+            if (traced) {  // live counters, not fault_reported: the row is the consumer's base
+                tj.set("hard_faults_total", static_cast<unsigned long long>(st.faults));
+                tj.set("hard_fault_bytes_total", static_cast<unsigned long long>(st.fault_bytes));
+            }
+            arr.push(std::move(tj));
+        }
+        Json a = Json::object();
+        set_model_key(a, m);
+        a.set("table_seq", static_cast<unsigned long long>(m.table_seq));
+        a.set("part", static_cast<unsigned long long>(part));
+        a.set("parts", static_cast<unsigned long long>(parts));
+        a.set("tensor_count", static_cast<unsigned long long>(n));
+        a.set("architecture", m.gguf.architecture);
+        a.set("layer_count", m.gguf.layer_count);
+        a.set("file_bytes", static_cast<unsigned long long>(m.gguf.file_bytes));
+        if (!m.si.model.empty()) a.set("si_model", m.si.model);
+        a.set("tensors", std::move(arr));
+        hub_->emit("xray.model.tensors", std::move(a), Stream::main, m.si.model_instance_id);
+    }
+    return true;
+}
+
+// xray.tensors.changed: tensors whose residency moved since their last report.
+// The scan resumes after the last tensor reported, so late tensors are not starved.
+void Collector::emit_tensor_changes(ModelState& m) {
+    const std::size_t n = m.tensors.size();
+    // Before the first successful measurement no table has been sent, so there is no
+    // value the consumer holds to report changes against; once measured, the first
+    // table (same tick, before this) has set every last_ratio.
+    if (!hub_ || n == 0 || !m.measured) return;
+    const std::size_t cap = std::max<std::size_t>(1, opts_.max_changed_per_event);
+    const std::size_t max_events = std::max<std::size_t>(1, opts_.max_changed_events_per_tick);
+    std::vector<Json> batches;
+    Json cur = Json::array();
+    std::size_t next_start = m.change_cursor % n;
+    for (std::size_t k = 0; k < n; ++k) {
+        const std::size_t i = (m.change_cursor + k) % n;
+        const double now = m.tensors[i].ratio();
+        if (std::fabs(now - m.last_ratio[i]) < opts_.change_threshold) continue;
+        if (cur.items().size() >= cap) {
+            batches.push_back(std::move(cur));
+            cur = Json::array();
+        }
+        if (batches.size() >= max_events) {  // the rest report next tick
+            next_start = i;
+            break;
+        }
+        Json c = Json::object();
+        c.set("tensor", m.gguf.tensors[i].name);
+        c.set("from", r4(m.last_ratio[i]));
+        c.set("to", r4(now));
+        cur.push(std::move(c));
+        m.last_ratio[i] = now;  // only advanced when actually reported
+        next_start = (i + 1) % n;
+    }
+    m.change_cursor = next_start;
+    if (!cur.items().empty()) batches.push_back(std::move(cur));
+    for (auto& changes : batches) {
+        Json c = Json::object();
+        set_model_key(c, m);
+        c.set("changes", std::move(changes));
+        hub_->emit("xray.tensors.changed", std::move(c), Stream::main, m.si.model_instance_id);
+    }
+}
+
+// xray.faults.tensors (main stream): per-tensor cumulative fault totals, only for
+// tensors whose total rose since their last report, so hard_faults (faults since
+// that report) is always >= 1. Nothing is ever re-sent: a late subscriber takes
+// totals from the table rows. At most max_fault_tensors_per_event entries per event
+// and max_fault_events_per_tick events per tick; the scan resumes after the last
+// tensor reported. Runs after charge_faults and before emit_table in a tick.
+void Collector::emit_tensor_faults(ModelState& m) {
+    const std::size_t n = m.tensors.size();
+    if (!hub_ || n == 0) return;
+    const std::size_t cap = std::max<std::size_t>(1, opts_.max_fault_tensors_per_event);
+    const std::size_t max_events = std::max<std::size_t>(1, opts_.max_fault_events_per_tick);
+    std::vector<Json> batches;
+    Json cur = Json::array();
+    std::size_t next_start = m.fault_cursor % n;
+    for (std::size_t k = 0; k < n; ++k) {
+        const std::size_t i = (m.fault_cursor + k) % n;
+        const auto& st = m.tensors[i];
+        if (st.faults <= m.fault_reported[i]) continue;
+        if (cur.items().size() >= cap) {
+            batches.push_back(std::move(cur));
+            cur = Json::array();
+        }
+        if (batches.size() >= max_events) {  // the rest report next tick
+            next_start = i;
+            break;
+        }
+        Json tj = Json::object();
+        tj.set("tensor", m.gguf.tensors[i].name);
+        tj.set("hard_faults", static_cast<unsigned long long>(st.faults - m.fault_reported[i]));
+        tj.set("hard_faults_total", static_cast<unsigned long long>(st.faults));
+        tj.set("hard_fault_bytes_total", static_cast<unsigned long long>(st.fault_bytes));
+        cur.push(std::move(tj));
+        m.fault_reported[i] = st.faults;
+        next_start = (i + 1) % n;
+    }
+    m.fault_cursor = next_start;
+    if (!cur.items().empty()) batches.push_back(std::move(cur));
+    for (auto& entries : batches) {
+        Json a = Json::object();
+        set_model_key(a, m);
+        a.set("tensors", std::move(entries));
+        hub_->emit("xray.faults.tensors", std::move(a), Stream::main, m.si.model_instance_id);
     }
 }
 
@@ -240,8 +468,7 @@ void Collector::emit_samples(std::uint64_t fault_delta) {
             }
         }
         Json a = Json::object();
-        a.set("model", m.label);
-        a.set("model_file", m.file);
+        set_model_key(a, m);
         a.set("total_bytes", static_cast<unsigned long long>(m.total_pages * ps));
         a.set("resident_bytes", static_cast<unsigned long long>(m.resident_pages * ps));
         a.set("resident_ratio", r4(m.total_pages ? static_cast<double>(m.resident_pages) / m.total_pages : 0));
@@ -270,8 +497,7 @@ void Collector::emit_samples(std::uint64_t fault_delta) {
 
         if (tracer_) {
             Json f = Json::object();
-            f.set("model", m.label);
-            f.set("model_file", m.file);
+            set_model_key(f, m);
             f.set("hard_faults", static_cast<unsigned long long>(m.faults_tick));
             f.set("hard_fault_bytes", static_cast<unsigned long long>(m.fault_bytes_tick));
             f.set("hard_faults_total", static_cast<unsigned long long>(m.faults_total));
@@ -284,33 +510,18 @@ void Collector::emit_samples(std::uint64_t fault_delta) {
             for (const auto& [name, v] : gfaults) gf.set(name, static_cast<unsigned long long>(v));
             f.set("groups_total", std::move(gf));
             f.set("tracer_dropped", static_cast<unsigned long long>(tracer_->dropped()));
+            f.set("dropped_before_seen", static_cast<unsigned long long>(dropped_unseen_));
             hub_->emit("xray.faults.sample", std::move(f), Stream::samples, m.si.model_instance_id);
+
+            // Main-stream fault deltas first, in keyframe ticks too: a table that follows
+            // carries the same totals, so the consumer's max() agrees either way.
+            emit_tensor_faults(m);
         }
 
-        // Tensors whose residency moved since the last report.
-        Json changes = Json::array();
-        for (std::size_t i = 0; i < m.tensors.size(); ++i) {
-            const double now = m.tensors[i].ratio();
-            if (m.last_ratio[i] < 0) {  // first measurement: baseline only
-                m.last_ratio[i] = now;
-                continue;
-            }
-            if (std::fabs(now - m.last_ratio[i]) < opts_.change_threshold) continue;
-            if (changes.items().size() >= opts_.max_changed_per_event) break;  // the rest report next tick
-            Json c = Json::object();
-            c.set("tensor", m.gguf.tensors[i].name);
-            c.set("from", r4(m.last_ratio[i]));
-            c.set("to", r4(now));
-            changes.push(std::move(c));
-            m.last_ratio[i] = now;
-        }
-        if (!changes.items().empty()) {
-            Json c = Json::object();
-            c.set("model", m.label);
-            c.set("model_file", m.file);
-            c.set("changes", std::move(changes));
-            hub_->emit("xray.tensors.changed", std::move(c), Stream::main, m.si.model_instance_id);
-        }
+        // Order per model: fault deltas, then the table if due, then (only without a
+        // table) changes. A keyframe carries every current ratio and resets the change
+        // baseline, so that model sends no changes this tick.
+        if (!emit_table(m)) emit_tensor_changes(m);
     }
 
     if (have_counters_) {
@@ -366,9 +577,19 @@ bool Collector::tick() {
         return false;
     }
     ++ticks_;
+    resend_state_if_due();  // before any model's events of this tick
+    // Faults drained now were delivered since the previous tick; most happened in that
+    // interval, but delivery can lag (ETW flushes about once a second). Charge them against
+    // the models known before this tick re-reads the views, so a view that went away (or
+    // was replaced at the same address) still takes its own faults delivered in time. A
+    // fault counts for a mapping only if it is stamped at or after the mapping's seen_ns, so
+    // a late fault of a replaced view is dropped rather than charged to its successor, and a
+    // model first seen in this tick gets nothing from before it was seen. charge_faults also
+    // resets every model's per-tick counts, so a newly attached model's xray.faults.sample
+    // shows 0 for this tick.
+    if (tracer_) charge_faults(tracer_->drain());
     attach_new_models(probe_->mapped_files());
     for (auto& [base, m] : models_) measure(m);
-    if (tracer_) charge_faults(tracer_->drain());
     ProcessCounters c;
     std::uint64_t delta = 0;
     if (probe_->counters(c)) {

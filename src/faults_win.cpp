@@ -36,6 +36,21 @@ constexpr std::size_t kMaxPending = 1u << 20;
 #define EVENT_TRACE_SYSTEM_LOGGER_MODE 0x02000000
 #endif
 
+// QueryPerformanceCounter ticks to nanoseconds without overflow: whole seconds and the
+// remainder are converted separately (the remainder is below freq, so remainder * 1e9
+// fits in 64 bits for any frequency under 18.4 GHz).
+std::uint64_t qpc_to_ns(LONGLONG ticks, std::uint64_t freq) {
+    if (ticks <= 0 || freq == 0) return 0;
+    const auto t = static_cast<std::uint64_t>(ticks);
+    return (t / freq) * 1000000000ull + (t % freq) * 1000000000ull / freq;
+}
+
+std::uint64_t qpc_frequency() {
+    LARGE_INTEGER f{};
+    QueryPerformanceFrequency(&f);  // cannot fail on Windows XP and later
+    return f.QuadPart > 0 ? static_cast<std::uint64_t>(f.QuadPart) : 0;
+}
+
 struct Props {
     EVENT_TRACE_PROPERTIES p;
     wchar_t name[64];
@@ -45,7 +60,7 @@ void init_props(Props& pr) {
     std::memset(&pr, 0, sizeof pr);
     pr.p.Wnode.BufferSize = sizeof pr;
     pr.p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-    pr.p.Wnode.ClientContext = 1;  // QPC timestamps
+    pr.p.Wnode.ClientContext = 1;  // QPC timestamps (kept raw by PROCESS_TRACE_MODE_RAW_TIMESTAMP below)
     pr.p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
     pr.p.EnableFlags = EVENT_TRACE_FLAG_MEMORY_HARD_FAULTS;
     pr.p.BufferSize = 256;  // KiB
@@ -57,7 +72,7 @@ void init_props(Props& pr) {
 
 class EtwTracer final : public FaultTracer {
 public:
-    explicit EtwTracer(std::uint32_t pid) : pid_(pid) {}
+    explicit EtwTracer(std::uint32_t pid) : pid_(pid), qpc_freq_(qpc_frequency()) {}
 
     ~EtwTracer() override {
         stopping_ = true;
@@ -84,7 +99,11 @@ public:
         refresh_threads();
         EVENT_TRACE_LOGFILEW lf{};
         lf.LoggerName = const_cast<wchar_t*>(kSessionName);
-        lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+        // RAW_TIMESTAMP: without it ETW converts EVENT_HEADER::TimeStamp to system time
+        // (FILETIME, 100 ns since 1601); with it the value stays in the clock the session
+        // was started with, which is QPC (ClientContext = 1), so it compares with now_ns().
+        lf.ProcessTraceMode =
+            PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
         lf.EventRecordCallback = &EtwTracer::on_event;
         lf.Context = this;
         trace_ = OpenTraceW(&lf);
@@ -110,6 +129,12 @@ public:
     }
 
     std::uint64_t dropped() const override { return dropped_.load(); }
+
+    std::uint64_t now_ns() const override {
+        LARGE_INTEGER c{};
+        QueryPerformanceCounter(&c);
+        return qpc_to_ns(c.QuadPart, qpc_freq_);
+    }
 
 private:
     static void WINAPI on_event(PEVENT_RECORD r) {
@@ -137,7 +162,7 @@ private:
             ++dropped_;
             return;
         }
-        pending_.push_back({va, bytes});
+        pending_.push_back({va, bytes, qpc_to_ns(r->EventHeader.TimeStamp.QuadPart, qpc_freq_)});
     }
 
     bool owns_thread(std::uint32_t tid) {
@@ -159,6 +184,7 @@ private:
     }
 
     std::uint32_t pid_;
+    const std::uint64_t qpc_freq_;  // set once before the consumer thread starts; read-only after
     TRACEHANDLE session_ = 0;
     TRACEHANDLE trace_ = INVALID_PROCESSTRACE_HANDLE;
     std::thread consumer_, refresher_;

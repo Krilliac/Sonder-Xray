@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "check.hpp"
 #include "gguf.hpp"
 #include "gguf_writer.hpp"
@@ -60,6 +62,38 @@ TEST("gguf: non power-of-two alignment is refused") {
     auto data = testgguf::build({{"blk.0.attn_q.weight", {8}, 0, 32}}, 24);
     GgufError err;
     CHECK(!parse_gguf(data.data(), data.size(), data.size(), err).has_value());
+}
+
+TEST("gguf: tensor names up to 256 bytes parse, longer ones are refused") {
+    const std::string ok_name(256, 'a');
+    auto ok = testgguf::build({{ok_name, {8}, 0, 32}});
+    GgufError err;
+    auto m = parse_gguf(ok.data(), ok.size(), ok.size(), err);
+    REQUIRE(m.has_value());
+    REQUIRE(m->tensors.size() == 1);
+    CHECK_EQ(m->tensors[0].name, ok_name);
+
+    const std::string long_name(257, 'a');
+    auto bad = testgguf::build({{long_name, {8}, 0, 32}});
+    GgufError err2;
+    CHECK(!parse_gguf(bad.data(), bad.size(), bad.size(), err2).has_value());
+    CHECK(err2.message.find("tensor name") != std::string::npos);
+    CHECK(err2.message.find("257") != std::string::npos);
+    CHECK(err2.message.find("256") != std::string::npos);
+}
+
+TEST("gguf: the tensor-name cap is checked on the declared length, before the name is read") {
+    const std::string long_name(257, 'a');
+    auto data = testgguf::build({{long_name, {8}, 0, 32}});
+    const auto at = std::search(data.begin(), data.end(), long_name.begin(), long_name.end());
+    REQUIRE(at != data.end());
+    REQUIRE(at - data.begin() >= 8);
+    // Cut the file right after the name's length field: reading the name first would
+    // fail as truncated; checking the declared length first reports the cap.
+    const std::size_t cut = static_cast<std::size_t>(at - data.begin());
+    GgufError err;
+    CHECK(!parse_gguf(data.data(), cut, cut, err).has_value());
+    CHECK(err.message.find("tensor name is 257 bytes") != std::string::npos);
 }
 
 TEST("gguf: read_gguf reads a file on disk") {
