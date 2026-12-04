@@ -1,7 +1,6 @@
 // sonder-xray: see README.md.
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -55,9 +54,9 @@ const char* kUsage =
     "  --table-interval S      resend the per-tensor table (xray.model.tensors) every S seconds\n"
     "                          (default 60; 0 = no timed resend; a value between 0 and 1 counts\n"
     "                          as 1; a plain decimal number such as 60, 0.5 or 1e2). A model's\n"
-    "                          table is also resent once a quarter of the main event ring (2048\n"
-    "                          events), not counting table parts, has been emitted since its\n"
-    "                          last table began, with any S\n"
+    "                          table is also resent once half of the main event ring (4096\n"
+    "                          events, of any kind) has been emitted since its last table\n"
+    "                          began, with any S\n"
     "  --listen HOST:PORT      producer address (default 127.0.0.1:11439)\n"
     "  --no-serve              do not serve telemetry\n"
     "  --token-file PATH       require this bearer token on every request\n"

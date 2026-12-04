@@ -545,22 +545,36 @@ TEST("collector: xray.model.tensors chunks the table in file order") {
     CHECK(find(evs, "xray.faults.tensors") == nullptr);  // no tracer, no fault event
 }
 
-TEST("collector: a full 24-tensor chunk is 176 attribute nodes, 224 with the fault fields") {
-    {
-        Rig r("xray_table_nodes.gguf", 24, CollectorOptions{}, false);
+TEST("collector: a full 24-tensor part is 179 nodes, 227 with fault fields, +1 with si_model") {
+    // 1 (attributes) + 9 scalars (model, model_file, table_seq, part, parts, tensor_count,
+    // architecture, layer_count, file_bytes) [+ si_model] + 1 (tensors) + 24 rows x (7 | 9).
+    struct Case {
+        const char* file;
+        bool tracer, si;
+        std::size_t nodes;
+    };
+    for (const Case& k : {Case{"xray_nodes_plain.gguf", false, false, 179}, Case{"xray_nodes_f.gguf", true, false, 227},
+                          Case{"xray_nodes_si.gguf", false, true, 180}, Case{"xray_nodes_f_si.gguf", true, true, 228}}) {
+        Rig r(k.file, 24, CollectorOptions{}, k.tracer);
+        if (k.si) r.c->set_si_links({{k.file, "qwen-coder", "mi-5"}}, "tel-1");
         const auto evs = r.tick();
         const auto tabs = collect(evs, "xray.model.tensors");
         REQUIRE(tabs.size() == 1);
-        CHECK_EQ(tabs[0]->get("attributes")->get("tensors")->items().size(), static_cast<std::size_t>(24));
-        CHECK_EQ(node_count(*tabs[0]->get("attributes")), static_cast<std::size_t>(176));  // 8 + 24 * 7
+        const Json* a = tabs[0]->get("attributes");
+        CHECK_EQ(a->get("tensors")->items().size(), static_cast<std::size_t>(24));
+        CHECK_EQ(node_count(*a), k.nodes);
+        CHECK_EQ(a->get("architecture")->str(), std::string("llama"));
+        CHECK_EQ(a->get("layer_count")->as_int(), 12LL);  // blk.0 .. blk.11
+        CHECK_EQ(a->get("file_bytes")->as_int(), static_cast<long long>(r.data.size()));
+        if (k.si) {
+            REQUIRE(a->get("si_model") != nullptr);
+            CHECK_EQ(a->get("si_model")->str(), std::string("qwen-coder"));
+            CHECK_EQ(tabs[0]->get("model_instance_id")->str(), std::string("mi-5"));
+        } else {
+            CHECK(a->get("si_model") == nullptr);
+        }
+        CHECK_EQ(check_budget(evs), 1u);
     }
-    Rig r("xray_table_nodes_f.gguf", 24, CollectorOptions{}, true);
-    const auto evs = r.tick();
-    const auto tabs = collect(evs, "xray.model.tensors");
-    REQUIRE(tabs.size() == 1);
-    CHECK_EQ(tabs[0]->get("attributes")->get("tensors")->items().size(), static_cast<std::size_t>(24));
-    CHECK_EQ(node_count(*tabs[0]->get("attributes")), static_cast<std::size_t>(224));  // 8 + 24 * 9
-    CHECK_EQ(check_budget(evs), 1u);
 }
 
 TEST("collector: table keyframe is re-sent after the interval, not before") {
@@ -899,48 +913,61 @@ std::vector<Json> main_only(const std::vector<Json>& evs) {
     return out;
 }
 
+// Main-stream sequence numbers of each keyframe's first part (of `model`, or of any model when
+// it is empty), over a run of main events.
+std::vector<std::size_t> keyframe_seqs(const std::vector<Json>& main_events, const std::string& model = "") {
+    std::vector<std::size_t> out;
+    for (const auto& e : main_events)
+        if (is_table(e) && (model.empty() || of_model(e, model)) && e.get("attributes")->get("part")->as_int() == 0)
+            out.push_back(static_cast<std::size_t>(e.get("sequence")->as_int()));
+    return out;
+}
+
+// The ring rule re-keys a model once at least `half` main events of any kind have gone by
+// since its keyframe began, at the first check after that: so consecutive keyframe starts are
+// at least `half` and at most half - 1 + E apart, E being the main events between two
+// consecutive checks. E is bounded here by the largest sum of two adjacent ticks' main events.
+void check_spacing(const std::vector<std::size_t>& starts, std::size_t half, const std::vector<std::size_t>& per_tick) {
+    std::size_t e = per_tick.empty() ? 0 : per_tick[0];
+    for (std::size_t i = 0; i + 1 < per_tick.size(); ++i) e = std::max(e, per_tick[i] + per_tick[i + 1]);
+    for (std::size_t k = 1; k < starts.size(); ++k) {
+        const std::size_t gap = starts[k] - starts[k - 1];
+        CHECK(gap >= half);
+        CHECK(gap <= half - 1 + e);
+    }
+}
+
 // Drives a 40-tensor model (2 table parts) on a 256-event hub with flapping residency until three
 // keyframes have been sent, with no clock movement. Mutations killed: no ring rule, ring rule off
-// when the interval is 0, a threshold other than capacity / 4, a table that falls out of the ring,
-// table parts counted toward the rule.
+// when the interval is 0, a threshold other than capacity / 2, a table that falls out of the ring.
 void run_ring_rule(const char* file, double interval) {
     constexpr std::size_t kCap = 256;
     CollectorOptions opts;
     opts.table_interval_s = interval;
     Rig r(file, 40, opts, false, kCap);
     std::vector<Json> main_events;
-    std::vector<std::size_t> starts;  // non-table main events emitted before each keyframe's first part
+    std::vector<std::size_t> per_tick;
     std::vector<long long> seqs;
-    std::size_t non_table = 0;
     bool resident = false;
-    for (int t = 0; t < 400 && starts.size() < 3; ++t) {
+    for (int t = 0; t < 600 && seqs.size() < 3; ++t) {
         if (t > 0) {
             resident = !resident;
             for (std::size_t i = 0; i < 40; ++i) r.set_resident(i, resident);
         }
         const auto evs = r.tick();
         check_budget(evs);  // node, array and string limits of every new event
-        for (const auto& e : evs) {
-            if (!is_main_stream(e)) continue;
-            if (is_table(e)) {
-                if (e.get("attributes")->get("part")->as_int() == 0) {
-                    starts.push_back(non_table);
-                    seqs.push_back(e.get("attributes")->get("table_seq")->as_int());
-                }
-            } else {
-                ++non_table;
-            }
+        const auto mains = main_only(evs);
+        per_tick.push_back(mains.size());
+        for (const auto& e : mains) {
+            if (is_table(e) && e.get("attributes")->get("part")->as_int() == 0)
+                seqs.push_back(e.get("attributes")->get("table_seq")->as_int());
             main_events.push_back(e);
         }
-        if (!starts.empty()) CHECK(has_complete_table(main_events, kCap));
+        if (!seqs.empty()) CHECK(has_complete_table(main_events, kCap));
     }
-    REQUIRE(starts.size() == 3);
+    REQUIRE(seqs.size() == 3);
     CHECK((seqs == std::vector<long long>{1, 2, 3}));
-    for (std::size_t k = 1; k < starts.size(); ++k) {
-        const std::size_t gap = starts[k] - starts[k - 1];  // non-table main events between keyframe starts
-        CHECK(gap >= kCap / 4);
-        CHECK(gap <= kCap / 4 + 2);  // a tick adds at most 2 changed events
-    }
+    check_spacing(keyframe_seqs(main_events), kCap / 2, per_tick);
 }
 
 }  // namespace
@@ -1064,7 +1091,7 @@ TEST("collector: keyframes continue when the clock goes backwards") {
     CHECK((table_seqs(r.tick()) == std::vector<long long>{4}));
 }
 
-TEST("collector: ring rule sends a new table after capacity/4 non-table main events, with a long interval") {
+TEST("collector: ring rule sends a new table after capacity/2 main events, with a long interval") {
     run_ring_rule("xray_ring_long.gguf", 1e12);
 }
 
@@ -1162,21 +1189,6 @@ const ModelState* model_by_label(const std::vector<ModelState>& ms, const std::s
     return nullptr;
 }
 
-// Non-table main events counted before each keyframe start (part 0) of `model`, over a
-// run of main events.
-std::vector<std::size_t> keyframe_marks(const std::vector<Json>& main_events, const std::string& model) {
-    std::vector<std::size_t> out;
-    std::size_t non_table = 0;
-    for (const auto& e : main_events) {
-        if (!is_table(e)) {
-            ++non_table;
-            continue;
-        }
-        if (of_model(e, model) && e.get("attributes")->get("part")->as_int() == 0) out.push_back(non_table);
-    }
-    return out;
-}
-
 }  // namespace
 
 TEST("collector: table rows carry fault totals while tracing, explicit zeros included (C1)") {
@@ -1252,7 +1264,7 @@ TEST("collector: without a tracer table rows have only the six base fields (C3)"
     check_rows(evs);
 }
 
-TEST("collector: 49 tensors chunk as 24, 24, 1; a full part is 224 nodes traced, 176 not (C4)") {
+TEST("collector: 49 tensors chunk as 24, 24, 1; a full part is 227 nodes traced, 179 not (C4)") {
     {
         Rig r("xray_chunk49_f.gguf", 49, CollectorOptions{}, true);
         const auto evs = r.tick();
@@ -1261,16 +1273,16 @@ TEST("collector: 49 tensors chunk as 24, 24, 1; a full part is 224 nodes traced,
         CHECK_EQ(tabs[0]->get("attributes")->get("tensors")->items().size(), static_cast<std::size_t>(24));
         CHECK_EQ(tabs[1]->get("attributes")->get("tensors")->items().size(), static_cast<std::size_t>(24));
         CHECK_EQ(tabs[2]->get("attributes")->get("tensors")->items().size(), static_cast<std::size_t>(1));
-        CHECK_EQ(node_count(*tabs[0]->get("attributes")), static_cast<std::size_t>(224));
-        CHECK_EQ(node_count(*tabs[1]->get("attributes")), static_cast<std::size_t>(224));
+        CHECK_EQ(node_count(*tabs[0]->get("attributes")), static_cast<std::size_t>(227));
+        CHECK_EQ(node_count(*tabs[1]->get("attributes")), static_cast<std::size_t>(227));
         CHECK_EQ(check_budget(evs), 3u);
     }
     Rig r("xray_chunk49.gguf", 49, CollectorOptions{}, false);
     const auto evs = r.tick();
     const auto tabs = collect(evs, "xray.model.tensors");
     REQUIRE(tabs.size() == 3);
-    CHECK_EQ(node_count(*tabs[0]->get("attributes")), static_cast<std::size_t>(176));
-    CHECK_EQ(node_count(*tabs[1]->get("attributes")), static_cast<std::size_t>(176));
+    CHECK_EQ(node_count(*tabs[0]->get("attributes")), static_cast<std::size_t>(179));
+    CHECK_EQ(node_count(*tabs[1]->get("attributes")), static_cast<std::size_t>(179));
 }
 
 TEST("collector: xray.faults.tensors is on the main stream (C5)") {
@@ -1356,17 +1368,18 @@ TEST("collector: a late subscriber rebuilds fault totals from the main ring alon
 
 TEST("collector: fault events count toward the ring rule; a replay always rebuilds the totals (C10)") {
     constexpr std::size_t kCap = 256;
-    constexpr std::size_t kQ = kCap / 4;
     CollectorOptions opts;
     opts.table_interval_s = 0;
     Rig r("xray_ring_faults.gguf", 40, opts, true, kCap);
     std::vector<Json> main_events;
+    std::vector<std::size_t> per_tick;
     for (int t = 0; t < 400; ++t) {
         if (t > 0) r.fault(7, 4096);
         const auto evs = r.tick();
         check_budget(evs);
-        for (const auto& e : evs)
-            if (is_main_stream(e)) main_events.push_back(e);
+        const auto mains = main_only(evs);
+        per_tick.push_back(mains.size());
+        main_events.insert(main_events.end(), mains.begin(), mains.end());
         CHECK(has_complete_table(main_events, kCap));
         const auto rb = rebuild(replay_main(r.hub), "xray_ring_faults");
         REQUIRE(rb.has_value());
@@ -1381,19 +1394,16 @@ TEST("collector: fault events count toward the ring rule; a replay always rebuil
             CHECK_EQ(*rb->bytes[i], static_cast<long long>(m.tensors[i].fault_bytes));
         }
     }
-    const auto marks = keyframe_marks(main_events, "xray_ring_faults");
-    REQUIRE(marks.size() >= 3);
-    for (std::size_t k = 1; k < marks.size(); ++k) {
-        const std::size_t gap = marks[k] - marks[k - 1];
-        CHECK(gap >= kQ);
-        CHECK(gap <= kQ + 1);  // one fault event per tick
-    }
+    const auto starts = keyframe_seqs(main_events, "xray_ring_faults");
+    REQUIRE(starts.size() >= 3);
+    check_spacing(starts, kCap / 2, per_tick);
 }
 
-TEST("collector: other models' table parts do not count toward a model's ring rule (C11)") {
+TEST("collector: two static models whose tables fit in half the ring keep table_seq 1 (C11)") {
     CollectorOptions opts;
     opts.table_interval_s = 0;
-    Rig r("xray_two_static_a.gguf", 240, opts, false, 64);  // 10 parts each, 20 > capacity/4
+    // 10 parts each: 3 lifecycle events + 20 parts = 23 main events in all, under 64 / 2.
+    Rig r("xray_two_static_a.gguf", 240, opts, false, 64);
     r.add_second("xray_two_static_b.gguf", 240);
     for (int t = 0; t < 50; ++t) r.tick();
     const auto models = r.c->models();
@@ -1402,14 +1412,14 @@ TEST("collector: other models' table parts do not count toward a model's ring ru
     CHECK_EQ(models[1].table_seq, static_cast<std::uint64_t>(1));
 }
 
-TEST("collector: each model keeps its own ring mark (C12)") {
+TEST("collector: each model keeps its own ring start (C12)") {
     constexpr std::size_t kCap = 64;
-    constexpr std::size_t kQ = kCap / 4;
     CollectorOptions opts;
     opts.table_interval_s = 0;
     Rig r("xray_two_flap_a.gguf", 240, opts, false, kCap);
     r.add_second("xray_two_flap_b.gguf", 240);
     std::vector<Json> main_events;
+    std::vector<std::size_t> per_tick;
     bool on = false;
     for (int t = 0; t < 80; ++t) {
         if (t > 0) {
@@ -1420,21 +1430,24 @@ TEST("collector: each model keeps its own ring mark (C12)") {
         const auto evs = r.tick();
         check_budget(evs);
         const auto mains = main_only(evs);
+        per_tick.push_back(mains.size());
         main_events.insert(main_events.end(), mains.begin(), mains.end());
         CHECK(has_complete_table(main_events, kCap, "xray_two_flap_a"));
         CHECK(has_complete_table(main_events, kCap, "xray_two_flap_b"));
     }
     for (const char* model : {"xray_two_flap_a", "xray_two_flap_b"}) {
-        const auto marks = keyframe_marks(main_events, model);
-        CHECK(marks.size() >= 3);
-        for (std::size_t k = 1; k < marks.size(); ++k) CHECK(marks[k] - marks[k - 1] >= kQ);
+        const auto starts = keyframe_seqs(main_events, model);
+        CHECK(starts.size() >= 3);
+        check_spacing(starts, kCap / 2, per_tick);
     }
 }
 
-TEST("collector: a model's own table parts do not count toward its ring rule (C13)") {
+TEST("collector: a static model whose table fits in half the ring sends one keyframe (C13)") {
     CollectorOptions opts;
     opts.table_interval_s = 0;
-    Rig r("xray_own_parts.gguf", 480, opts, false, 64);  // 20 parts >= capacity/4
+    // 20 parts: with attached and mapped, 22 main events, under 64 / 2 but over 64 / 4, so a
+    // quarter-ring threshold that counts table parts would re-key every tick.
+    Rig r("xray_own_parts.gguf", 480, opts, false, 64);
     std::size_t keyframes = 0;
     for (int t = 0; t < 50; ++t) {
         const auto evs = r.tick();
@@ -1558,6 +1571,7 @@ TEST("collector: a seeded script never lets a fresh main replay disagree with th
     };
 
     for (int t = 0; t < 300; ++t) {
+        const bool b_was_mapped = b_mapped;
         if (t > 0 && rnd(20) == 0) {  // unmap or map the second model again
             if (b_mapped) {
                 r.unmap_second();
@@ -1578,12 +1592,16 @@ TEST("collector: a seeded script never lets a fresh main replay disagree with th
             res_b[i] = !res_b[i];
             r.set_resident_b(i, res_b[i]);
         }
-        for (std::uint64_t k = rnd(4); k > 0; --k) {
-            const std::size_t i = static_cast<std::size_t>(rnd(kNa));
-            r.fault(i, 4096);
-            ++faults_a[i];
-        }
-        if (b_mapped)
+        // Faults are charged before views are re-read, so they only count for a model the
+        // collector had already seen (not in the very first tick, nor in the tick a model
+        // is mapped) and that is still mapped.
+        if (t > 0)
+            for (std::uint64_t k = rnd(4); k > 0; --k) {
+                const std::size_t i = static_cast<std::size_t>(rnd(kNa));
+                r.fault(i, 4096);
+                ++faults_a[i];
+            }
+        if (t > 0 && b_was_mapped && b_mapped)
             for (std::uint64_t k = rnd(4); k > 0; --k) {
                 const std::size_t i = static_cast<std::size_t>(rnd(kNb));
                 r.fault_b(i, 4096);
@@ -1602,4 +1620,185 @@ TEST("collector: a seeded script never lets a fresh main replay disagree with th
     }
     CHECK(remaps >= 4);   // the script did exercise re-mapping
     CHECK(rebuilt > 300);  // the second model was rebuilt too, not only the first
+}
+
+// ---- Fault charging order, the half-ring rule, and repeated state events ----------
+
+TEST("collector: faults of a view replaced at the same address stay with the old mapping") {
+    Rig r("xray_swap_x.gguf", 8, CollectorOptions{}, true);
+    TestFile y("xray_swap_y.gguf", 6, "_y");
+    r.tick();
+    // Faults on X during the interval in which X is replaced by Y at the same base.
+    r.fault(2, 4096);
+    r.fault(5, 4096);
+    r.fp->views[0] = {y.path, kViewBase, y.data.size(), 0};
+    auto evs = r.tick();
+    const std::size_t un = first_index(evs, "xray.model.unmapped");
+    const std::size_t mp = first_index(evs, "xray.model.mapped");
+    const std::size_t tb = first_index(evs, "xray.model.tensors");
+    REQUIRE(un < evs.size());
+    REQUIRE(mp < evs.size());
+    REQUIRE(tb < evs.size());
+    CHECK(un < mp);
+    CHECK(mp < tb);
+    CHECK_EQ(evs[un].get("attributes")->get("model_file")->str(), std::string("xray_swap_x.gguf"));
+    CHECK_EQ(evs[mp].get("attributes")->get("model_file")->str(), std::string("xray_swap_y.gguf"));
+    const auto tabs = collect(evs, "xray.model.tensors");
+    REQUIRE(tabs.size() == 1);
+    for (const auto& row : tabs[0]->get("attributes")->get("tensors")->items()) {
+        REQUIRE(row.get("hard_faults_total") != nullptr);
+        CHECK_EQ(row.get("hard_faults_total")->as_int(), 0LL);
+        CHECK_EQ(row.get("hard_fault_bytes_total")->as_int(), 0LL);
+    }
+    for (const Json* e : collect(evs, "xray.faults.tensors"))
+        for (const auto& f : e->get("attributes")->get("tensors")->items())
+            for (const auto& t : y.model.tensors) CHECK(f.get("tensor")->str() != t.name);
+    CHECK(none(evs, "xray.faults.tensors"));  // X's faults left with X
+
+    r.ft->next.push_back({kViewBase + y.model.tensors[1].file_offset + 10, 4096});
+    evs = r.tick();
+    const auto ft = collect(evs, "xray.faults.tensors");
+    REQUIRE(ft.size() == 1);
+    const auto& entries = ft[0]->get("attributes")->get("tensors")->items();
+    REQUIRE(entries.size() == 1);
+    CHECK_EQ(entries[0].get("tensor")->str(), y.model.tensors[1].name);
+    CHECK_EQ(entries[0].get("hard_faults")->as_int(), 1LL);
+    CHECK_EQ(entries[0].get("hard_faults_total")->as_int(), 1LL);
+}
+
+TEST("collector: an idle model keeps a complete table while another is re-mapped every tick (R1)") {
+    constexpr std::size_t kCap = 64;
+    CollectorOptions opts;
+    opts.table_interval_s = 0;
+    Rig r("xray_r1_a.gguf", 8, opts, true, kCap);  // A: 1 part, idle
+    r.add_second("xray_r1_b.gguf", 240);           // B: 10 parts, re-mapped every other tick
+    r.set_resident(3, true);
+    std::vector<Json> main_events;
+    std::vector<std::size_t> per_tick;
+    auto run = [&](const std::vector<Json>& evs) {
+        check_budget(evs);
+        const auto mains = main_only(evs);
+        per_tick.push_back(mains.size());
+        main_events.insert(main_events.end(), mains.begin(), mains.end());
+    };
+    run(r.tick());
+    r.fault(4, 4096);
+    run(r.tick());
+    bool b_mapped = true;
+    constexpr int kTicks = 600;  // B's tables alone fill the 64-event ring dozens of times
+    for (int t = 0; t < kTicks; ++t) {
+        if (b_mapped) r.unmap_second();
+        else r.map_second();
+        b_mapped = !b_mapped;
+        run(r.tick());
+        const auto rb = rebuild(replay_main(r.hub), "xray_r1_a");
+        REQUIRE(rb.has_value());
+        REQUIRE(rb->ratio.size() == 8);
+        for (std::size_t i = 0; i < 8; ++i) {
+            CHECK(std::fabs(rb->ratio[i] - (i == 3 ? 1.0 : 0.0)) < 0.05);
+            REQUIRE(rb->total[i].has_value());
+            CHECK_EQ(*rb->total[i], i == 4 ? 1LL : 0LL);
+        }
+    }
+    const auto starts = keyframe_seqs(main_events, "xray_r1_a");
+    CHECK(starts.size() >= 3);                                     // A is being re-keyed
+    CHECK(starts.size() < static_cast<std::size_t>(kTicks) / 3);  // but far from every tick
+    check_spacing(starts, kCap / 2, per_tick);
+}
+
+TEST("collector: a quiet system emits nothing on main and never re-keys (R2)") {
+    CollectorOptions opts;
+    opts.table_interval_s = 0;
+    Rig r("xray_quiet.gguf", 8, opts, true, 64);
+    CHECK((table_seqs(r.tick()) == std::vector<long long>{1}));
+    for (int t = 0; t < 200; ++t) CHECK(main_only(r.tick()).empty());
+    const auto models = r.c->models();
+    REQUIRE(models.size() == 1);
+    CHECK_EQ(models[0].table_seq, static_cast<std::uint64_t>(1));
+}
+
+TEST("collector: a fault total survives many wraps of the main ring (R3)") {
+    constexpr std::size_t kCap = 64;
+    CollectorOptions opts;
+    opts.table_interval_s = 0;
+    Rig r("xray_wrap_totals.gguf", 8, opts, true, kCap);
+    r.tick();
+    r.fault(5, 4096);
+    r.tick();
+    bool on = false;
+    const std::uint64_t first_next = r.hub.window(Stream::main).next;
+    for (int t = 0; t < 1000; ++t) {
+        on = !on;
+        r.set_resident(0, on);  // one changed event per tick
+        r.tick();
+        const auto rb = rebuild(replay_main(r.hub), "xray_wrap_totals");
+        REQUIRE(rb.has_value());
+        for (std::size_t i = 0; i < 8; ++i) {
+            REQUIRE(rb->total[i].has_value());
+            CHECK_EQ(*rb->total[i], i == 5 ? 1LL : 0LL);
+            CHECK_EQ(*rb->bytes[i], i == 5 ? 4096LL : 0LL);
+        }
+        CHECK(std::fabs(rb->ratio[0] - (on ? 1.0 : 0.0)) < 0.05);
+    }
+    CHECK(r.hub.window(Stream::main).next - first_next >= 10 * kCap);  // the ring really wrapped
+}
+
+TEST("collector: table rows ahead of a fault backlog give exact totals through the consumer rule (R4)") {
+    CollectorOptions opts;
+    opts.max_fault_events_per_tick = 1;  // 32 deltas per tick
+    Rig r("xray_rows_ahead.gguf", 70, opts, true);
+    r.tick();
+    for (std::size_t i = 0; i < 70; ++i) r.fault(i, 4096);
+    r.advance_s(60);
+    bool backlog = true;
+    for (int t = 0; t < 4; ++t) {
+        const auto evs = r.tick();
+        if (t == 0) CHECK((table_seqs(evs) == std::vector<long long>{2, 2, 2}));  // keyframe tick
+        const auto rb = rebuild(replay_main(r.hub), "xray_rows_ahead");
+        REQUIRE(rb.has_value());
+        REQUIRE(rb->total.size() == 70);
+        for (std::size_t i = 0; i < 70; ++i) {
+            REQUIRE(rb->total[i].has_value());
+            CHECK_EQ(*rb->total[i], 1LL);  // not 2: later deltas carry totals, not increments
+            CHECK_EQ(*rb->bytes[i], 4096LL);
+        }
+        const auto models = r.c->models();
+        REQUIRE(models.size() == 1);
+        bool pending = false;
+        for (std::size_t i = 0; i < 70; ++i)
+            if (models[0].fault_reported[i] != models[0].tensors[i].faults) pending = true;
+        if (t == 0) CHECK(pending);  // the rows really were ahead of the deltas
+        backlog = pending;
+    }
+    CHECK(!backlog);  // 32 + 32 + 6: drained by the third tick
+}
+
+TEST("collector: xray.attached and xray.fault_tracing are repeated, unchanged, once per half ring") {
+    constexpr std::size_t kCap = 64;
+    CollectorOptions opts;
+    opts.table_interval_s = 0;
+    Rig r("xray_state_resend.gguf", 8, opts, true, kCap);
+    std::vector<Json> main_events;
+    bool on = false;
+    for (int t = 0; t < 300; ++t) {
+        if (t > 0) {
+            on = !on;
+            r.set_resident(0, on);  // steady change traffic
+        }
+        const auto mains = main_only(r.tick());
+        main_events.insert(main_events.end(), mains.begin(), mains.end());
+        const auto replay = replay_main(r.hub);
+        CHECK(first_index(replay, "xray.attached") < replay.size());
+        CHECK(first_index(replay, "xray.fault_tracing") < replay.size());
+    }
+    for (const char* type : {"xray.attached", "xray.fault_tracing"}) {
+        const auto sends = collect(main_events, type);
+        REQUIRE(sends.size() >= 3);
+        const std::string first = sends[0]->get("attributes")->dump();
+        for (std::size_t k = 1; k < sends.size(); ++k) {
+            CHECK_EQ(sends[k]->get("attributes")->dump(), first);
+            const long long gap = sends[k]->get("sequence")->as_int() - sends[k - 1]->get("sequence")->as_int();
+            CHECK(gap >= static_cast<long long>(kCap / 2));
+        }
+    }
 }

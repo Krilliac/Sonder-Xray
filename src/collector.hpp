@@ -44,13 +44,13 @@ struct ModelState {
     std::string file;    // basename
     SiModelLink si;      // empty unless linked to Sonder-Inference
     std::vector<TensorState> tensors;      // parallel to gguf.tensors
-    std::vector<double> last_ratio;        // for change events
+    std::vector<double> last_ratio;        // value the consumer holds (set by every table, then by changes)
     std::size_t change_cursor = 0;         // next tensor the change scan examines
     std::vector<std::uint64_t> fault_reported;  // per tensor: faults total at its last xray.faults.tensors report
     std::size_t fault_cursor = 0;          // next tensor the fault-report scan examines
-    // Count of non-table main-stream events (main next sequence minus table parts emitted)
-    // when this model's last keyframe began; the ring rule measures from here.
-    std::uint64_t table_mark = 0;
+    // Main-stream next sequence taken just before the first part of this model's last
+    // keyframe; the ring rule measures from here.
+    std::uint64_t table_start = 0;
     bool measured = false;                 // a residency measurement has succeeded
     std::uint64_t table_seq = 0;           // xray.model.tensors keyframes sent for this mapping
     std::uint64_t table_sent_ns = 0;       // clock value when the last keyframe was sent
@@ -64,8 +64,8 @@ struct CollectorOptions {
     double change_threshold = 0.05;           // xray.tensors.changed when a tensor moves this much
     std::size_t max_changed_per_event = 32;
     std::size_t max_changed_events_per_tick = 16;  // xray.tensors.changed events per model per tick
-    // xray.model.tensors chunk size: 24 rows x 9 nodes + 8 = 224 attribute nodes with the
-    // fault fields, under the consumer's 256.
+    // xray.model.tensors chunk size: 1 + 10 + 1 + 24 rows x 9 nodes = 228 attribute nodes
+    // with the fault fields and si_model, under the consumer's 256.
     std::size_t max_table_tensors_per_event = 24;
     std::size_t max_fault_tensors_per_event = 32;  // xray.faults.tensors entries per event
     std::size_t max_fault_events_per_tick = 16;    // xray.faults.tensors events per model per tick
@@ -100,6 +100,9 @@ private:
     void measure(ModelState& m);
     void charge_faults(const std::vector<HardFault>& faults);
     void emit_model(const ModelState& m, const char* type);
+    Json attached_attributes() const;
+    Json fault_tracing_attributes() const;
+    void resend_state_if_due();
     void emit_samples(std::uint64_t fault_delta);
     bool emit_table(ModelState& m);  // true when a keyframe was sent
     void emit_tensor_changes(ModelState& m);
@@ -120,7 +123,10 @@ private:
     GpuSample gpu_;
     bool exited_ = false;
     std::uint64_t ticks_ = 0;
-    std::uint64_t table_parts_ = 0;  // xray.model.tensors parts emitted (all models); the ring rule excludes them
+    // Main-stream next sequence when xray.attached (and xray.fault_tracing) were last sent;
+    // both are re-sent under the same ring rule as a model's table.
+    std::uint64_t state_start_ = 0;
+    bool tracing_announced_ = false;  // xray.fault_tracing has been sent (set_fault_tracer was called)
     std::map<std::string, std::string> rejected_;  // path -> reason, reported once
 };
 
