@@ -47,6 +47,17 @@ TEST("telemetry: envelope fields and stream ids") {
     CHECK(e0->get("producer")->get("stream") == nullptr);
 }
 
+TEST("telemetry: resume cursor validation") {
+    CHECK(valid_resume_cursor(""));
+    CHECK(valid_resume_cursor("xr-abc-7"));
+    CHECK(valid_resume_cursor("xr-abc-7,xr-abc-s3"));
+    CHECK(valid_resume_cursor("xr-other-9"));
+    CHECK(!valid_resume_cursor("27"));
+    CHECK(!valid_resume_cursor("xr-abc-x"));
+    CHECK(!valid_resume_cursor("xr-abc-7,"));
+    CHECK(!valid_resume_cursor("xr-abc-7,junk"));
+}
+
 TEST("telemetry: resume from a retained id, from an old id, and from another instance") {
     TelemetryHub hub(ident(), 4);
     for (int i = 0; i < 10; ++i) hub.emit("t", attrs(i));  // retains 6..9

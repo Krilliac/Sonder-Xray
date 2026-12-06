@@ -376,6 +376,9 @@ void HttpServer::handle(std::intptr_t fd) {
 
     std::string last = req.header("last-event-id");
     if (last.empty()) last = url_decode(req.param("last_event_id"));
+    if (!valid_resume_cursor(last))
+        return error(400, "invalid_last_event_id",
+                     "last_event_id must be event ids like <instance>-<seq> or <instance>-s<seq>, comma-separated");
     Cursor cur = hub_.subscribe(last, req.param("since") == "now");
 
     std::string h = "HTTP/1.1 200 OK\r\nContent-Type: ";

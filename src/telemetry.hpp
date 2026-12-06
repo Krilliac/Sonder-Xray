@@ -95,4 +95,8 @@ public:
 // Parses one Last-Event-ID member; false when malformed.
 bool parse_event_id(const std::string& id, std::string& instance, Stream& stream, std::uint64_t& seq);
 
+// True when every comma-separated member of a Last-Event-ID / last_event_id value parses as an event id.
+// An empty value is valid (no cursor). Ids of another instance are valid (they replay from the start).
+bool valid_resume_cursor(const std::string& value);
+
 }  // namespace xray
