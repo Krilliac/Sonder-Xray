@@ -134,11 +134,11 @@ TEST("http: SSE stream with retry, ids and resume") {
 TEST("http: malformed resume cursor is rejected with 400") {
     Fixture f;
     for (const char* path : {"/v1/telemetry/ndjson", "/v1/telemetry/sse"}) {
-        const auto q = request(f.server->port(), std::string("GET ") + path + "?last_event_id=27 HTTP/1.1\r\nHost: x\r\n\r\n");
+        const auto q = request(f.server->port(), std::string("GET ") + path + "?last_event_id=27 HTTP/1.1\r\nHost: x\r\n\r\n", "\r\n\r\n");
         CHECK(q.rfind("HTTP/1.1 400", 0) == 0);
         CHECK(q.find("invalid_last_event_id") != std::string::npos);
         CHECK(q.find("invalid_request_error") != std::string::npos);
-        const auto h = request(f.server->port(), std::string("GET ") + path + " HTTP/1.1\r\nHost: x\r\nLast-Event-ID: 27\r\n\r\n");
+        const auto h = request(f.server->port(), std::string("GET ") + path + " HTTP/1.1\r\nHost: x\r\nLast-Event-ID: 27\r\n\r\n", "\r\n\r\n");
         CHECK(h.rfind("HTTP/1.1 400", 0) == 0);
         CHECK(h.find("text/event-stream") == std::string::npos);
     }
