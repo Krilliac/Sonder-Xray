@@ -125,6 +125,7 @@ const char* reason(int code) {
     switch (code) {
         case 200: return "OK";
         case 204: return "No Content";
+        case 400: return "Bad Request";
         case 401: return "Unauthorized";
         case 403: return "Forbidden";
         case 404: return "Not Found";
@@ -376,6 +377,9 @@ void HttpServer::handle(std::intptr_t fd) {
 
     std::string last = req.header("last-event-id");
     if (last.empty()) last = url_decode(req.param("last_event_id"));
+    if (!valid_resume_cursor(last))
+        return error(400, "invalid_last_event_id",
+                     "last_event_id must be event ids like <instance>-<seq> or <instance>-s<seq>, comma-separated");
     Cursor cur = hub_.subscribe(last, req.param("since") == "now");
 
     std::string h = "HTTP/1.1 200 OK\r\nContent-Type: ";

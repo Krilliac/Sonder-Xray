@@ -93,6 +93,21 @@ bool parse_event_id(const std::string& raw, std::string& instance, Stream& strea
     return true;
 }
 
+bool valid_resume_cursor(const std::string& value) {
+    if (value.empty()) return true;
+    std::size_t start = 0;
+    while (true) {
+        auto comma = value.find(',', start);
+        if (comma == std::string::npos) comma = value.size();
+        std::string inst;
+        Stream st;
+        std::uint64_t seq = 0;
+        if (!parse_event_id(value.substr(start, comma - start), inst, st, seq)) return false;
+        if (comma == value.size()) return true;
+        start = comma + 1;
+    }
+}
+
 TelemetryHub::TelemetryHub(Identity id, std::size_t cap) : id_(std::move(id)), cap_(cap ? cap : 1) {}
 
 void TelemetryHub::emit(const std::string& type, Json attributes, Stream stream, const std::string& model_instance_id,
