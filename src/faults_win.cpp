@@ -56,12 +56,16 @@ bool is_xray_image(std::wstring_view image_path, std::wstring_view own_image_pat
 }
 
 bool etw_fault_matches_target(std::uint32_t event_pid, std::uint32_t target_pid, bool tid_in_target) {
-    // The PageFault_HardFault payload carries the faulting thread's id (TThreadId) besides
-    // the header's ProcessId, and nothing in this repo establishes that the header always
-    // names the faulting process, so a fault on a known target thread counts whatever the
-    // header says (the behaviour before per-PID sessions). TID reuse is bounded by the
-    // Thread End events of the same session, which erase a TID once delivered.
-    return event_pid == target_pid || tid_in_target;
+    // A HardFault event's header names the faulting process, or carries -1 when the kernel
+    // logged it outside that context. Microsoft's TraceEvent parser
+    // (KernelTraceEventParser.cs, MemoryHardFaultTraceData.FixupData) replaces the header
+    // ThreadId/ProcessId only when they are -1, and its Dispatch asserts the payload
+    // TThreadId equals the header ThreadId. So fall back to the thread id only when the
+    // header carries no specific user process (unknown 0xFFFFFFFF, or Idle 0 / System 4);
+    // a different valid PID must not match a recycled TID (finding M10-08).
+    if (event_pid == target_pid) return true;
+    if (event_pid != 0 && event_pid != 4 && event_pid != 0xFFFFFFFFu) return false;
+    return tid_in_target;
 }
 
 void merge_thread_snapshot(std::unordered_set<std::uint32_t>& snapshot, const std::vector<ThreadEvent>& during) {

@@ -2480,13 +2480,13 @@ TEST("collector: M10-08 isolates ETW session names, filters foreign PIDs, and su
     CHECK(s1.find(L"1234") != std::wstring::npos);
     CHECK(s2.find(L"5678") != std::wstring::npos);
 
-    // Part 2: A fault matches on the header PID or on a known target thread, whatever PID
-    // the header carries (the header is not established to name the faulting process).
+    // Part 2: A foreign valid PID must NOT match through a recycled TID; a header carrying no
+    // specific user process (unknown 0xFFFFFFFF, Idle 0, System 4) falls back to the TID.
     CHECK(etw_fault_matches_target(1000, 1000, false));
     CHECK(etw_fault_matches_target(0xFFFFFFFFu, 1000, true));
     CHECK(etw_fault_matches_target(4, 1000, true));
     CHECK(etw_fault_matches_target(0, 1000, true));
-    CHECK(etw_fault_matches_target(2000, 1000, true));
+    CHECK(!etw_fault_matches_target(2000, 1000, true));  // valid foreign PID + recycled TID -> reject
     CHECK(!etw_fault_matches_target(2000, 1000, false));
     CHECK(!etw_fault_matches_target(0xFFFFFFFFu, 1000, false));
 
