@@ -202,6 +202,115 @@ TEST("http: unknown route and method") {
               .rfind("HTTP/1.1 405", 0) == 0);
 }
 
+TEST("http: stop() closes stalled clients and joins workers promptly") {
+#if defined(_WIN32)
+    // Keep Winsock initialized across server->stop() so WSACleanup() in stop() does not tear down test sockets.
+    WSADATA wd;
+    const bool wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wd) == 0);
+#endif
+    Fixture f;
+    std::vector<sock_t> stalled;
+    for (int i = 0; i < 4; ++i) {
+        sock_t s = connect_to(f.server->port());
+        const char* partial = "GET /v1/xray/health HTTP/1.1\r\n";
+        ::send(s, partial, static_cast<int>(std::strlen(partial)), 0);
+        stalled.push_back(s);
+    }
+    // Also hold an open SSE subscriber stream.
+    sock_t sse = connect_to(f.server->port());
+    const char* sse_req = "GET /v1/telemetry/sse HTTP/1.1\r\nHost: x\r\n\r\n";
+    ::send(sse, sse_req, static_cast<int>(std::strlen(sse_req)), 0);
+    char hdr[512];
+    const int got = ::recv(sse, hdr, sizeof hdr, 0);
+    CHECK(got > 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    f.server->stop();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(elapsed_ms < 1500);
+
+    // Every stalled socket must already have been closed by its worker before stop() returned.
+    for (sock_t s : stalled) {
+#if defined(_WIN32)
+        DWORD tv = 200;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof tv);
+#else
+        timeval tv{0, 200000};
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+#endif
+        char b[16];
+        const int n = ::recv(s, b, sizeof b, 0);
+        CHECK_EQ(n, 0);
+    }
+
+    // Close client sockets before Fixture destructs so unfixed detached threads can unwind cleanly during RED.
+    for (sock_t s : stalled) close_s(s);
+    close_s(sse);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+#if defined(_WIN32)
+    if (wsa_ok) WSACleanup();
+#endif
+}
+
+TEST("http: enforces concurrent connection cap and recovers after clients close") {
+    Fixture f;
+    std::vector<sock_t> held;
+    for (int i = 0; i < 32; ++i) held.push_back(connect_to(f.server->port()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    // Connections above the 32-connection cap must be rejected immediately without hanging.
+    int rejected = 0;
+    for (int i = 0; i < 6; ++i) {
+        sock_t extra = connect_to(f.server->port());
+#if defined(_WIN32)
+        DWORD tv = 300;
+        setsockopt(extra, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof tv);
+#else
+        timeval tv{0, 300000};
+        setsockopt(extra, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+#endif
+        char buf[512];
+        const int n = ::recv(extra, buf, sizeof buf, 0);
+        if (n == 0 || (n > 0 && std::string(buf, static_cast<std::size_t>(n)).rfind("HTTP/1.1 503", 0) == 0))
+            ++rejected;
+        close_s(extra);
+    }
+    CHECK_EQ(rejected, 6);
+
+    for (sock_t s : held) close_s(s);
+    // Allow workers to observe EOF and be reaped; subsequent healthy requests must succeed.
+    bool recovered = false;
+    for (int tries = 0; tries < 20; ++tries) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto resp = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: x\r\n\r\n");
+        if (resp.rfind("HTTP/1.1 200", 0) == 0) {
+            recovered = true;
+            break;
+        }
+    }
+    CHECK(recovered);
+}
+
+TEST("http: idle pre-auth Slowloris client is closed on receive timeout") {
+    Fixture f;
+    sock_t idle = connect_to(f.server->port());
+#if defined(_WIN32)
+    DWORD tv = 6500;
+    setsockopt(idle, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof tv);
+#else
+    timeval tv{6, 500000};
+    setsockopt(idle, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+#endif
+    const char* partial = "GET /v1/xray/health HTTP/1.1\r\n";
+    ::send(idle, partial, static_cast<int>(std::strlen(partial)), 0);
+    char b[16];
+    const int n = ::recv(idle, b, sizeof b, 0);
+    CHECK_EQ(n, 0);  // server closed the stalled client on timeout (not client-side ETIMEDOUT/-1)
+    close_s(idle);
+}
+
 namespace {
 
 struct TinyLoopbackServer {

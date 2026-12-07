@@ -24,6 +24,8 @@ struct ServerOptions {
     std::string token;                      // empty: no auth
     int keepalive_ms = 15000;
     int max_subscribers = 8;
+    int max_connections = 32;
+    int io_timeout_ms = 5000;
 };
 
 std::vector<std::string> default_cors_origins();
@@ -45,18 +47,30 @@ public:
     Json discovery() const;
 
 private:
+    struct ClientSlot {
+        std::intptr_t fd = -1;
+        bool done = false;
+        std::thread thread;
+    };
+
     void accept_loop();
     void handle(std::intptr_t fd);
+    void reap_finished();
 
     TelemetryHub& hub_;
     ServerOptions opts_;
     std::vector<std::pair<std::string, JsonRoute>> routes_;
     std::intptr_t listen_fd_ = -1;
     int bound_port_ = 0;
+#if defined(_WIN32)
+    bool wsa_started_ = false;
+#endif
     std::atomic<bool> running_{false};
     std::atomic<int> subscribers_{0};
     std::atomic<int> active_{0};
     std::thread acceptor_;
+    std::mutex conn_mu_;
+    std::vector<std::unique_ptr<ClientSlot>> workers_;
 };
 
 }  // namespace xray
