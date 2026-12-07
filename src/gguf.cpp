@@ -18,6 +18,10 @@ constexpr std::uint32_t kMaxDims = 8;
 // The GGUF spec says 64; X-ray accepts up to 256 so that a name always fits the
 // Observatory's string limit in the events that carry it.
 constexpr std::uint64_t kMaxTensorName = 256;
+constexpr std::uint64_t kMaxMetaString = 256;
+constexpr std::uint64_t kMaxErrorKey = 128;
+constexpr std::uint64_t kMinTensorInfoBytes = 32;  // 8 name_len + 4 nd + 8 dim0 + 4 type + 8 offset
+constexpr std::uint64_t kMaxInitialTensorReserve = 4096;
 
 class Source {
 public:
@@ -25,6 +29,7 @@ public:
     virtual bool read(void* out, std::size_t n) = 0;
     virtual bool skip(std::uint64_t n) = 0;
     virtual std::uint64_t pos() const = 0;
+    virtual std::uint64_t remaining() const = 0;
 };
 
 class MemSource final : public Source {
@@ -42,6 +47,7 @@ public:
         return true;
     }
     std::uint64_t pos() const override { return p_; }
+    std::uint64_t remaining() const override { return n_ - p_; }
 
 private:
     const unsigned char* d_;
@@ -66,6 +72,7 @@ public:
         return static_cast<bool>(f_);
     }
     std::uint64_t pos() const override { return p_; }
+    std::uint64_t remaining() const override { return size_ - p_; }
 
 private:
     std::ifstream& f_;
@@ -84,10 +91,34 @@ bool rd_string_body(Source& s, std::uint64_t n, std::string& out) {
     return n == 0 || s.read(out.data(), static_cast<std::size_t>(n));
 }
 
-bool rd_string(Source& s, std::string& out) {
+// Reads a GGUF string whose declared length is at most kMaxString, keeping at most `cap`
+// bytes in `out` and skipping any remaining bytes without allocating them.
+bool rd_string_capped(Source& s, std::uint64_t cap, std::string& out, bool* truncated = nullptr) {
     std::uint64_t n = 0;
     if (!rd(s, n) || n > kMaxString) return false;
-    return rd_string_body(s, n, out);
+    const std::uint64_t take = std::min(n, cap);
+    if (!rd_string_body(s, take, out)) return false;
+    if (n > take) {
+        if (!s.skip(n - take)) return false;
+        // Avoid splitting a trailing multi-byte UTF-8 sequence when truncated.
+        std::size_t back = 0;
+        while (back < 3 && back < out.size() &&
+               (static_cast<unsigned char>(out[out.size() - 1 - back]) & 0xC0) == 0x80) {
+            ++back;
+        }
+        if (back < out.size()) {
+            const unsigned char lead = static_cast<unsigned char>(out[out.size() - 1 - back]);
+            std::size_t want = 0;
+            if ((lead & 0xE0) == 0xC0) want = 2;
+            else if ((lead & 0xF0) == 0xE0) want = 3;
+            else if ((lead & 0xF8) == 0xF0) want = 4;
+            if (want > back + 1) out.resize(out.size() - 1 - back);
+        }
+        if (truncated) *truncated = true;
+    } else if (truncated) {
+        *truncated = false;
+    }
+    return true;
 }
 
 std::uint64_t scalar_size(std::uint32_t t) {
@@ -160,22 +191,32 @@ bool parse(Source& s, std::uint64_t file_bytes, GgufModel& m, GgufError& err) {
 
     for (std::uint64_t i = 0; i < n_kv; ++i) {
         std::string key;
+        bool key_truncated = false;
         std::uint32_t type = 0;
-        if (!rd_string(s, key) || !rd(s, type)) return fail(err, "truncated metadata");
-        if (key == "general.alignment" && type == 4) {
+        if (!rd_string_capped(s, kMaxMetaString, key, &key_truncated) || !rd(s, type))
+            return fail(err, "truncated metadata");
+        if (!key_truncated && key == "general.alignment" && type == 4) {
             if (!rd(s, m.alignment)) return fail(err, "truncated metadata");
             if (m.alignment == 0 || (m.alignment & (m.alignment - 1)) != 0)
                 return fail(err, "general.alignment is not a power of two");
-        } else if ((key == "general.architecture" || key == "general.name") && type == 8) {
+        } else if (!key_truncated && (key == "general.architecture" || key == "general.name") && type == 8) {
             std::string v;
-            if (!rd_string(s, v)) return fail(err, "truncated metadata");
-            (key == "general.name" ? m.name : m.architecture) = v;
+            if (!rd_string_capped(s, kMaxMetaString, v)) return fail(err, "truncated metadata");
+            (key == "general.name" ? m.name : m.architecture) = std::move(v);
         } else if (!skip_value(s, type)) {
-            return fail(err, "bad metadata value for key " + key);
+            std::string key_shown = key;
+            if (key_truncated || key_shown.size() > kMaxErrorKey) {
+                key_shown.resize(std::min<std::size_t>(key_shown.size(), static_cast<std::size_t>(kMaxErrorKey)));
+                key_shown += "...";
+            }
+            return fail(err, "bad metadata value for key " + key_shown);
         }
     }
 
-    m.tensors.reserve(static_cast<std::size_t>(n_tensors));
+    const std::uint64_t avail_bytes = std::min(s.remaining(), file_bytes > s.pos() ? file_bytes - s.pos() : 0);
+    const std::uint64_t max_fitting = avail_bytes / kMinTensorInfoBytes;
+    const std::uint64_t initial_reserve = std::min({n_tensors, max_fitting, kMaxInitialTensorReserve});
+    m.tensors.reserve(static_cast<std::size_t>(initial_reserve));
     for (std::uint64_t i = 0; i < n_tensors; ++i) {
         GgufTensor t;
         std::uint32_t nd = 0;
