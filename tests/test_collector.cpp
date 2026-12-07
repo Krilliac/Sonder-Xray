@@ -169,6 +169,10 @@ public:
     }
     std::uint64_t dropped() const override { return 0; }
     std::uint64_t now_ns() const override { return clock; }
+    bool live = true;
+    std::string reason;
+    bool alive() const override { return live; }
+    std::string failure_reason() const override { return reason; }
 };
 
 std::vector<Json> drain_events(TelemetryHub& hub, Cursor& c) {
@@ -2490,4 +2494,48 @@ TEST("collector: M10-07 rejects reparse/junction and non-disk mapped gguf files 
         CHECK(sys.empty());
     }
 #endif
+}
+
+TEST("collector: M10-08 isolates ETW session names, filters foreign PIDs, and surfaces dead tracer") {
+    // Part 1: Per-PID ETW session names prevent cross-instance session kill.
+    const std::wstring s1 = etw_session_name(1234);
+    const std::wstring s2 = etw_session_name(5678);
+    CHECK(s1 != s2);
+    CHECK(s1.find(L"1234") != std::wstring::npos);
+    CHECK(s2.find(L"5678") != std::wstring::npos);
+
+    // Part 2: Foreign valid PID must NOT match via recycled TID fallback; unknown/System PID may.
+    CHECK(etw_fault_matches_target(1000, 1000, false));
+    CHECK(etw_fault_matches_target(0xFFFFFFFFu, 1000, true));
+    CHECK(etw_fault_matches_target(4, 1000, true));
+    CHECK(etw_fault_matches_target(0, 1000, true));
+    CHECK(!etw_fault_matches_target(2000, 1000, true));  // valid foreign PID + recycled TID -> reject!
+
+    // Part 3: Collector detects a stopped/failed tracer instead of emitting silent zeros.
+    Rig r("xray_m1008_dead.gguf", 4, CollectorOptions{}, true);
+    auto evs = r.tick();
+    CHECK_EQ(r.c->fault_status(), std::string("on"));
+    CHECK(find(evs, "xray.faults.sample") != nullptr);
+    const auto tabs1 = collect(evs, "xray.model.tensors");
+    REQUIRE(tabs1.size() == 1);
+    CHECK(tabs1[0]->get("attributes")->get("tensors")->items()[0].get("hard_faults_total") != nullptr);
+
+    // Simulate external ETW session stop.
+    r.ft->live = false;
+    r.ft->reason = "ETW session stopped externally";
+    evs = r.tick();
+    r.ft = nullptr;  // Collector destroyed the dead tracer during tick()
+    CHECK(r.c->fault_status().find("unavailable:") == 0);
+    CHECK(r.c->fault_status().find("ETW session stopped externally") != std::string::npos);
+    const Json* ft_ev = find(evs, "xray.fault_tracing");
+    REQUIRE(ft_ev != nullptr);
+    CHECK(ft_ev->get("attributes")->get("hard_fault_tracing")->str().find("unavailable:") == 0);
+    CHECK(find(evs, "xray.faults.sample") == nullptr);
+
+    // Subsequent keyframe must omit hard_faults_total (unknown, not silent 0).
+    r.advance_s(60);
+    evs = r.tick();
+    const auto tabs2 = collect(evs, "xray.model.tensors");
+    REQUIRE(tabs2.size() == 1);
+    CHECK(tabs2[0]->get("attributes")->get("tensors")->items()[0].get("hard_faults_total") == nullptr);
 }

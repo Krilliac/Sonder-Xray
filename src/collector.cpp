@@ -623,7 +623,16 @@ bool Collector::tick() {
     // model first seen in this tick gets nothing from before it was seen. charge_faults also
     // resets every model's per-tick counts, so a newly attached model's xray.faults.sample
     // shows 0 for this tick.
-    if (tracer_) charge_faults(tracer_->drain());
+    if (tracer_) {
+        charge_faults(tracer_->drain());
+        if (!tracer_->alive()) {
+            const std::string r = tracer_->failure_reason();
+            fault_status_ = "unavailable: " + (r.empty() ? std::string("tracer stopped") : r);
+            tracer_.reset();
+            tracing_announced_ = true;
+            if (hub_) hub_->emit("xray.fault_tracing", fault_tracing_attributes());
+        }
+    }
     attach_new_models(probe_->mapped_files());
     for (auto& [base, m] : models_) measure(m);
     ProcessCounters c;

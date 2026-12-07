@@ -23,6 +23,16 @@
 #include "si_link.hpp"
 #include "telemetry.hpp"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #ifndef XRAY_VERSION
 #define XRAY_VERSION "0.2.0"
 #endif
@@ -33,6 +43,40 @@ namespace {
 
 std::atomic<bool> g_stop{false};
 void on_signal(int) { g_stop = true; }
+
+#if defined(_WIN32)
+std::atomic<bool> g_attach_done{true};
+
+BOOL WINAPI on_console_ctrl(DWORD ctrl) {
+    switch (ctrl) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            g_stop = true;
+            if (ctrl == CTRL_CLOSE_EVENT || ctrl == CTRL_LOGOFF_EVENT || ctrl == CTRL_SHUTDOWN_EVENT) {
+                for (int i = 0; i < 200 && !g_attach_done.load(); ++i) Sleep(20);
+            }
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+struct AttachCtrlGuard {
+    AttachCtrlGuard() {
+        g_attach_done = false;
+        SetConsoleCtrlHandler(on_console_ctrl, TRUE);
+    }
+    ~AttachCtrlGuard() {
+        g_attach_done = true;
+        SetConsoleCtrlHandler(on_console_ctrl, FALSE);
+    }
+};
+#else
+struct AttachCtrlGuard {};
+#endif
 
 const char* kUsage =
     "sonder-xray " XRAY_VERSION " - live GGUF tensor residency for a running inference process\n"
@@ -279,6 +323,7 @@ int cmd_attach(int argc, char** argv) {
         return 1;
     }
 
+    AttachCtrlGuard ctrl_guard;
     TelemetryHub hub(make_identity(XRAY_VERSION), 8192);
     CollectorOptions copts;
     copts.table_interval_s = a.table_interval_s;

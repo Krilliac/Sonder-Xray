@@ -28,9 +28,17 @@ public:
     virtual std::uint64_t dropped() const = 0;
     // The current time on the clock that stamps HardFault::time_ns (monotonic, ns).
     virtual std::uint64_t now_ns() const = 0;
+    // True while the tracer is actively receiving events; false once stopped or failed.
+    virtual bool alive() const { return true; }
+    // Non-empty reason when alive() becomes false.
+    virtual std::string failure_reason() const { return {}; }
 };
 
 // Returns null with err set when tracing is unavailable (not elevated, not Windows).
 std::unique_ptr<FaultTracer> start_fault_tracer(std::uint32_t pid, std::string& err);
+
+// Helpers exposed for unit tests (ETW session naming and PID/TID event filtering).
+std::wstring etw_session_name(std::uint32_t self_pid);
+bool etw_fault_matches_target(std::uint32_t event_pid, std::uint32_t target_pid, bool tid_in_target);
 
 }  // namespace xray
