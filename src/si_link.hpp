@@ -38,4 +38,8 @@ bool verify_si_target_pid(std::uint32_t pid, std::string& err);
 // Fills pid, instance_id and models from a health document.
 void apply_health(const Json& health, SiInfo& info);
 
+// Polls <si_url>/v1/sonder/health and updates `info` only on HTTP 2xx JSON object responses.
+bool fetch_si_health(const std::string& si_url, const std::string& token, SiInfo& info, std::string& err,
+                     int* status_out = nullptr);
+
 }  // namespace xray

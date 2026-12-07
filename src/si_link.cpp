@@ -410,6 +410,35 @@ void apply_health(const Json& h, SiInfo& info) {
     }
 }
 
+bool fetch_si_health(const std::string& si_url, const std::string& token, SiInfo& info, std::string& err,
+                     int* status_out) {
+    if (si_url.empty()) return false;
+    std::string base = si_url;
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    int status = 0;
+    auto h = http_get_json(base + "/v1/sonder/health", token, err, &status);
+    if (status_out) *status_out = status;
+    if (status != 0 && (status < 200 || status >= 300)) {
+        std::string detail;
+        if (h && h->is_object()) {
+            if (const Json* eo = h->get("error"); eo && eo->is_object()) {
+                if (const Json* msg = eo->get("message"); msg && msg->is_string() && !msg->str().empty()) {
+                    detail = ": " + msg->str().substr(0, 200);
+                }
+            }
+        }
+        err = "HTTP " + std::to_string(status) + detail;
+        return false;
+    }
+    if (!h) return false;
+    if (!h->is_object()) {
+        err = "health response is not a JSON object";
+        return false;
+    }
+    apply_health(*h, info);
+    return true;
+}
+
 std::optional<SiInfo> read_ready_file(const std::string& path, std::string& err) {
     // SI writes it by atomic rename; on Windows a reader can briefly hit a
     // sharing violation, so retry the open (docs/SERVER.md, --ready-file).

@@ -679,3 +679,41 @@ TEST("si link: M10-10 rejects overflowing, truncated, and malformed chunked resp
     REQUIRE(ok.has_value());
     CHECK_EQ(ok->get("a")->as_int(), 1234LL);
 }
+
+TEST("si link: M10-11 fetch_si_health preserves linked models on non-2xx JSON errors") {
+    const std::string ok_body =
+        R"({"instance_id":"si-1","process":{"pid":777},"models":[{"id":"qwen","file":"qwen.gguf","model_instance_id":"mi-1"}]})";
+    const std::string err_401 = R"({"error":{"message":"unauthorized","type":"authentication_error","code":"unauthorized"}})";
+    const std::string err_503 = R"({"error":{"message":"overloaded","type":"server_error","code":"overloaded"}})";
+    const std::string err_429 = R"({"error":{"message":"rate limited","type":"rate_limit_error","code":"rate_limit"}})";
+    auto mk = [](const std::string& status_line, const std::string& body) {
+        return "HTTP/1.1 " + status_line + "\r\nContent-Type: application/json\r\nContent-Length: " +
+               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    };
+    ScriptedLoopbackServer srv({
+        mk("200 OK", ok_body),
+        mk("401 Unauthorized", err_401),
+        mk("503 Service Unavailable", err_503),
+        mk("429 Too Many Requests", err_429),
+    });
+    const std::string base = "http://127.0.0.1:" + std::to_string(srv.port);
+    SiInfo info;
+    std::string err;
+    int status = 0;
+    REQUIRE(fetch_si_health(base, "tok", info, err, &status));
+    CHECK_EQ(status, 200);
+    REQUIRE(info.models.size() == 1);
+    CHECK_EQ(info.models[0].file, std::string("qwen.gguf"));
+
+    // Non-2xx JSON error responses must return false, report HTTP status, and preserve info.models.
+    for (int want_status : {401, 503, 429}) {
+        err.clear();
+        status = 0;
+        CHECK(!fetch_si_health(base, "tok", info, err, &status));
+        CHECK_EQ(status, want_status);
+        CHECK(err.find(std::to_string(want_status)) != std::string::npos);
+        REQUIRE(info.models.size() == 1);
+        CHECK_EQ(info.models[0].file, std::string("qwen.gguf"));
+        CHECK_EQ(info.models[0].model_instance_id, std::string("mi-1"));
+    }
+}

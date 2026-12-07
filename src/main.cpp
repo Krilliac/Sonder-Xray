@@ -287,13 +287,10 @@ int cmd_attach(int argc, char** argv) {
     auto refresh_si = [&](bool report) {
         if (a.si_url.empty()) return false;
         std::string e;
-        int status = 0;
-        auto h = http_get_json(a.si_url + "/v1/sonder/health", a.si_token, e, &status);
-        if (!h) {
+        if (!fetch_si_health(a.si_url, a.si_token, si, e)) {
             if (report) std::fprintf(stderr, "Sonder-Inference health: %s\n", e.c_str());
             return false;
         }
-        apply_health(*h, si);
         return true;
     };
     refresh_si(true);
