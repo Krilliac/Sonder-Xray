@@ -62,6 +62,7 @@ private:
     std::vector<std::pair<std::string, JsonRoute>> routes_;
     std::intptr_t listen_fd_ = -1;
     int bound_port_ = 0;
+    bool is_loopback_bind_ = false;
 #if defined(_WIN32)
     bool wsa_started_ = false;
 #endif

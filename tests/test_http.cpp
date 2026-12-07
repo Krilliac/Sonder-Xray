@@ -106,7 +106,7 @@ struct Fixture {
 
 TEST("http: discovery document") {
     Fixture f;
-    const auto resp = request(f.server->port(), "GET /.well-known/sonder-telemetry HTTP/1.1\r\nHost: x\r\n\r\n");
+    const auto resp = request(f.server->port(), "GET /.well-known/sonder-telemetry HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     CHECK(resp.rfind("HTTP/1.1 200", 0) == 0);
     auto d = Json::parse(body_of(resp));
     REQUIRE(d.has_value());
@@ -127,7 +127,7 @@ TEST("http: SSE stream with retry, ids and resume") {
     f.hub.emit("xray.attached", a);
     f.hub.emit("xray.residency.sample", a, Stream::samples);
     f.hub.emit("xray.model.mapped", a);
-    const auto resp = request(f.server->port(), "GET /v1/telemetry/sse HTTP/1.1\r\nHost: x\r\nLast-Event-ID: xr-0123456789ab-0\r\n\r\n",
+    const auto resp = request(f.server->port(), "GET /v1/telemetry/sse HTTP/1.1\r\nHost: 127.0.0.1\r\nLast-Event-ID: xr-0123456789ab-0\r\n\r\n",
                               "id: xr-0123456789ab-1\n");
     CHECK(resp.find("text/event-stream") != std::string::npos);
     CHECK(body_of(resp).rfind("retry: 2000\n\n", 0) == 0);
@@ -139,18 +139,18 @@ TEST("http: SSE stream with retry, ids and resume") {
 TEST("http: malformed resume cursor is rejected with 400") {
     Fixture f;
     for (const char* path : {"/v1/telemetry/ndjson", "/v1/telemetry/sse"}) {
-        const auto q = request(f.server->port(), std::string("GET ") + path + "?last_event_id=27 HTTP/1.1\r\nHost: x\r\n\r\n", "\r\n\r\n");
+        const auto q = request(f.server->port(), std::string("GET ") + path + "?last_event_id=27 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "\r\n\r\n");
         CHECK(q.rfind("HTTP/1.1 400", 0) == 0);
         CHECK(q.find("invalid_last_event_id") != std::string::npos);
         CHECK(q.find("invalid_request_error") != std::string::npos);
-        const auto h = request(f.server->port(), std::string("GET ") + path + " HTTP/1.1\r\nHost: x\r\nLast-Event-ID: 27\r\n\r\n", "\r\n\r\n");
+        const auto h = request(f.server->port(), std::string("GET ") + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nLast-Event-ID: 27\r\n\r\n", "\r\n\r\n");
         CHECK(h.rfind("HTTP/1.1 400", 0) == 0);
         CHECK(h.find("text/event-stream") == std::string::npos);
     }
     // A well-formed id from another instance still replays from the start.
     Json a = Json::object();
     f.hub.emit("xray.attached", a);
-    const auto ok = request(f.server->port(), "GET /v1/telemetry/ndjson?last_event_id=xr-other-9 HTTP/1.1\r\nHost: x\r\n\r\n", "}\n");
+    const auto ok = request(f.server->port(), "GET /v1/telemetry/ndjson?last_event_id=xr-other-9 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "}\n");
     CHECK(ok.rfind("HTTP/1.1 200", 0) == 0);
     CHECK(ok.find("xray.attached") != std::string::npos);
 }
@@ -159,7 +159,7 @@ TEST("http: NDJSON stream and keepalive") {
     Fixture f;
     Json a = Json::object();
     f.hub.emit("xray.attached", a);
-    const auto resp = request(f.server->port(), "GET /v1/telemetry?format=ndjson HTTP/1.1\r\nHost: x\r\n\r\n", "}\n\n");
+    const auto resp = request(f.server->port(), "GET /v1/telemetry?format=ndjson HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "}\n\n");
     CHECK(resp.find("application/x-ndjson") != std::string::npos);
     const auto body = body_of(resp);
     auto line = Json::parse(body.substr(0, body.find('\n')));
@@ -170,12 +170,12 @@ TEST("http: NDJSON stream and keepalive") {
 TEST("http: CORS allowlist and preflight") {
     Fixture f;
     auto ok = request(f.server->port(),
-                      "OPTIONS /v1/telemetry/sse HTTP/1.1\r\nHost: x\r\nOrigin: http://127.0.0.1:5173\r\n\r\n");
+                      "OPTIONS /v1/telemetry/sse HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:5173\r\n\r\n");
     CHECK(ok.rfind("HTTP/1.1 204", 0) == 0);
     CHECK(ok.find("Access-Control-Allow-Origin: http://127.0.0.1:5173") != std::string::npos);
     CHECK(ok.find("Last-Event-ID") != std::string::npos);
     auto bad = request(f.server->port(),
-                       "GET /.well-known/sonder-telemetry HTTP/1.1\r\nHost: x\r\nOrigin: http://evil.example\r\n\r\n");
+                       "GET /.well-known/sonder-telemetry HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://evil.example\r\n\r\n");
     CHECK(bad.rfind("HTTP/1.1 403", 0) == 0);
     CHECK(bad.find("forbidden_origin") != std::string::npos);
     CHECK(bad.find("Access-Control-Allow-Origin") == std::string::npos);
@@ -183,22 +183,22 @@ TEST("http: CORS allowlist and preflight") {
 
 TEST("http: bearer token") {
     Fixture f("s3cret");
-    auto no = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: x\r\n\r\n");
+    auto no = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     CHECK(no.rfind("HTTP/1.1 401", 0) == 0);
-    auto wrong = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer nope\r\n\r\n");
+    auto wrong = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer nope\r\n\r\n");
     CHECK(wrong.rfind("HTTP/1.1 401", 0) == 0);
-    auto yes = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\n\r\n");
+    auto yes = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer s3cret\r\n\r\n");
     CHECK(yes.rfind("HTTP/1.1 200", 0) == 0);
     CHECK(body_of(yes).find("ready") != std::string::npos);
     auto pre = request(f.server->port(),
-                       "OPTIONS /v1/xray/health HTTP/1.1\r\nHost: x\r\nOrigin: http://localhost:5173\r\n\r\n");
+                       "OPTIONS /v1/xray/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:5173\r\n\r\n");
     CHECK(pre.rfind("HTTP/1.1 204", 0) == 0);  // preflight needs no token
 }
 
 TEST("http: unknown route and method") {
     Fixture f;
-    CHECK(request(f.server->port(), "GET /nope HTTP/1.1\r\nHost: x\r\n\r\n").rfind("HTTP/1.1 404", 0) == 0);
-    CHECK(request(f.server->port(), "POST /v1/xray/health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+    CHECK(request(f.server->port(), "GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").rfind("HTTP/1.1 404", 0) == 0);
+    CHECK(request(f.server->port(), "POST /v1/xray/health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
               .rfind("HTTP/1.1 405", 0) == 0);
 }
 
@@ -218,7 +218,7 @@ TEST("http: stop() closes stalled clients and joins workers promptly") {
     }
     // Also hold an open SSE subscriber stream.
     sock_t sse = connect_to(f.server->port());
-    const char* sse_req = "GET /v1/telemetry/sse HTTP/1.1\r\nHost: x\r\n\r\n";
+    const char* sse_req = "GET /v1/telemetry/sse HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
     ::send(sse, sse_req, static_cast<int>(std::strlen(sse_req)), 0);
     char hdr[512];
     const int got = ::recv(sse, hdr, sizeof hdr, 0);
@@ -284,7 +284,7 @@ TEST("http: enforces concurrent connection cap and recovers after clients close"
     bool recovered = false;
     for (int tries = 0; tries < 20; ++tries) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        const auto resp = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: x\r\n\r\n");
+        const auto resp = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         if (resp.rfind("HTTP/1.1 200", 0) == 0) {
             recovered = true;
             break;
@@ -529,5 +529,41 @@ TEST("si link: read_ready_file validates loopback URL and pid bounds") {
         TempFileGuard f("xray_ready_bigpid.json", R"({"pid":5000000000,"url":"http://127.0.0.1:11437"})");
         err.clear();
         CHECK(!read_ready_file(f.path, err).has_value());
+    }
+}
+
+TEST("http: M10-06 M12-03 enforces loopback Host header to block DNS rebinding") {
+    Fixture f;
+    const std::string pstr = std::to_string(f.server->port());
+
+    // Rebinding / non-loopback / missing / duplicate Host headers must be rejected with 403 forbidden_host.
+    for (const std::string& raw : {
+             std::string("GET /.well-known/sonder-telemetry HTTP/1.1\r\nHost: x\r\n\r\n"),
+             std::string("GET /v1/xray/health HTTP/1.1\r\nHost: rebind.attacker.example:" + pstr + "\r\n\r\n"),
+             std::string("GET /v1/telemetry/sse HTTP/1.1\r\nHost: 127.0.0.1.evil.example:" + pstr + "\r\n\r\n"),
+             std::string("GET /v1/xray/health HTTP/1.1\r\nHost: 127.1:" + pstr + "\r\n\r\n"),
+             std::string("OPTIONS /v1/telemetry/sse HTTP/1.1\r\nHost: rebind.attacker.example:" + pstr +
+                         "\r\nOrigin: http://127.0.0.1:5173\r\n\r\n"),
+             std::string("GET /v1/xray/health HTTP/1.1\r\n\r\n"),
+             std::string("GET /v1/xray/health HTTP/1.1\r\nHost: 127.0.0.1:" + pstr + "\r\nHost: evil.example\r\n\r\n"),
+         }) {
+        const auto resp = request(f.server->port(), raw, "\r\n\r\n");
+        CHECK(resp.rfind("HTTP/1.1 403", 0) == 0);
+        CHECK(resp.find("forbidden_host") != std::string::npos);
+        CHECK(resp.find("Access-Control-Allow-Origin") == std::string::npos);
+    }
+
+    // Valid loopback Host headers must succeed.
+    for (const std::string& host : {
+             std::string("127.0.0.1:" + pstr),
+             std::string("127.0.0.1"),
+             std::string("127.0.0.2:" + pstr),
+             std::string("localhost:" + pstr),
+             std::string("LOCALHOST"),
+             std::string("[::1]:" + pstr),
+             std::string("[::1]"),
+         }) {
+        const auto resp = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: " + host + "\r\n\r\n");
+        CHECK(resp.rfind("HTTP/1.1 200", 0) == 0);
     }
 }

@@ -120,7 +120,8 @@ Add `http://127.0.0.1:11439` as a producer (base URL; discovery is at
 SSE and NDJSON streams, `Last-Event-ID` resume across its two sequence
 streams (a malformed `Last-Event-ID` header or `last_event_id` query value is answered
 with HTTP 400 `invalid_last_event_id`; a well-formed id from another instance replays
-from the start of the retained window), keepalives, an exact-match CORS allowlist, optional bearer auth and
+from the start of the retained window), keepalives, an exact-match CORS allowlist, loopback `Host`
+header validation, optional bearer auth and
 at most 8 subscribers. Events are listed in [docs/EVENTS.md](docs/EVENTS.md).
 
 Run it next to Sonder-Inference on the same host: both use the host
