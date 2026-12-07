@@ -12,6 +12,7 @@
 
 #include "check.hpp"
 #include "collector.hpp"
+#include "console.hpp"
 #include "gguf_writer.hpp"
 
 #if defined(_WIN32)
@@ -2390,31 +2391,6 @@ TEST("collector: M10-05 bounds PageMap query span to tensor end and rejects over
     }
 }
 
-TEST("collector: M10-09 omits full host path from xray.model.unreadable reason") {
-    const std::string nested_path = "xray_m1009_private_folder/sub_secret/missing_model.gguf";
-    GgufError gerr;
-    CHECK(!read_gguf(nested_path, gerr).has_value());
-    CHECK(gerr.message.find("xray_m1009_private_folder") == std::string::npos);
-    CHECK(gerr.message.find("sub_secret") == std::string::npos);
-
-    auto fake = std::make_unique<FakeProbe>();
-    fake->views.push_back({nested_path, kViewBase, 2 * kMiB, 0});
-    TelemetryHub hub(make_identity("test"), 64);
-    Cursor cur = hub.subscribe("", false);
-    CollectorOptions opts;
-    opts.min_model_bytes = 0;
-    Collector c(std::move(fake), &hub, opts);
-    REQUIRE(c.tick());
-    const auto evs = drain_events(hub, cur);
-    const Json* un = find(evs, "xray.model.unreadable");
-    REQUIRE(un != nullptr);
-    CHECK_EQ(un->get("attributes")->get("model_file")->str(), std::string("missing_model.gguf"));
-    const std::string reason = un->get("attributes")->get("reason")->str();
-    CHECK(reason.find("xray_m1009_private_folder") == std::string::npos);
-    CHECK(reason.find("sub_secret") == std::string::npos);
-    CHECK(reason.find(nested_path) == std::string::npos);
-}
-
 TEST("collector: M10-07 rejects reparse/junction and non-disk mapped gguf files and filters find_processes by owner") {
     const std::string real_dir = "xray_m1007_real";
     const std::string link_dir = "xray_m1007_link";
@@ -2538,4 +2514,63 @@ TEST("collector: M10-08 isolates ETW session names, filters foreign PIDs, and su
     const auto tabs2 = collect(evs, "xray.model.tensors");
     REQUIRE(tabs2.size() == 1);
     CHECK(tabs2[0]->get("attributes")->get("tensors")->items()[0].get("hard_faults_total") == nullptr);
+}
+
+TEST("collector: M10-09 omits full host path from xray.model.unreadable reason") {
+    const std::string nested_path = "xray_m1009_private_folder/sub_secret/missing_model.gguf";
+    GgufError gerr;
+    CHECK(!read_gguf(nested_path, gerr).has_value());
+    CHECK(gerr.message.find("xray_m1009_private_folder") == std::string::npos);
+    CHECK(gerr.message.find("sub_secret") == std::string::npos);
+
+    auto fake = std::make_unique<FakeProbe>();
+    fake->views.push_back({nested_path, kViewBase, 2 * kMiB, 0});
+    TelemetryHub hub(make_identity("test"), 64);
+    Cursor cur = hub.subscribe("", false);
+    CollectorOptions opts;
+    opts.min_model_bytes = 0;
+    Collector c(std::move(fake), &hub, opts);
+    REQUIRE(c.tick());
+    const auto evs = drain_events(hub, cur);
+    const Json* un = find(evs, "xray.model.unreadable");
+    REQUIRE(un != nullptr);
+    CHECK_EQ(un->get("attributes")->get("model_file")->str(), std::string("missing_model.gguf"));
+    const std::string reason = un->get("attributes")->get("reason")->str();
+    CHECK(reason.find("xray_m1009_private_folder") == std::string::npos);
+    CHECK(reason.find("sub_secret") == std::string::npos);
+    CHECK(reason.find(nested_path) == std::string::npos);
+}
+
+TEST("console: M10-12 sanitizes ANSI/OSC/C1 escape sequences in rendered frame") {
+    const std::string path = "xray_m1012_ansi.gguf";
+    const std::string hostile_arch = std::string("\x1b]52;c;YWJj\x07llama-caf\xC3\xA9\xC2\x9B" "31m\x9B" "2J");
+    const auto data = testgguf::build(page_tensors(2), 4096, hostile_arch);
+    REQUIRE(testgguf::write(path, data));
+    {
+        auto fake = std::make_unique<FakeProbe>();
+        fake->pi.name = std::string("infer\x1b]0;pwn\x07.exe");
+        fake->views.push_back({path, kViewBase, data.size(), 0});
+        fake->flags.assign(4, 0);
+        TelemetryHub hub(make_identity("test"), 64);
+        CollectorOptions opts;
+        opts.min_model_bytes = 0;
+        Collector c(std::move(fake), &hub, opts);
+        c.set_si_links({{path, std::string("mod\x1b[31m\xC2\x9D" "0;x\x07"), "mi-1"}}, "si-1");
+        REQUIRE(c.tick());
+        REQUIRE(c.models().size() == 1);
+
+        ConsoleOptions co;
+        co.unicode = false;
+        co.color = false;
+        const std::string frame = render_frame(c, co, 0.0);
+        CHECK(frame.find('\x1b') == std::string::npos);
+        CHECK(frame.find('\x07') == std::string::npos);
+        CHECK(frame.find("\xC2\x9B") == std::string::npos);
+        CHECK(frame.find("\xC2\x9D") == std::string::npos);
+        CHECK(frame.find('\x9B') == std::string::npos);
+        CHECK(frame.find("xray_m1012_ansi.gguf") != std::string::npos);
+        CHECK(frame.find("llama-caf\xC3\xA9") != std::string::npos);  // valid UTF-8 preserved
+        CHECK(frame.find("SI model mod?") != std::string::npos);
+    }
+    std::remove(path.c_str());
 }

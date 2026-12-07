@@ -144,7 +144,7 @@ int cmd_gguf(int argc, char** argv) {
     GgufError err;
     auto m = read_gguf(argv[2], err);
     if (!m) {
-        std::fprintf(stderr, "%s\n", err.message.c_str());
+        std::fprintf(stderr, "%s: %s\n", sanitize_terminal(argv[2]).c_str(), sanitize_terminal(err.message).c_str());
         return 1;
     }
     if (json) {
@@ -171,9 +171,9 @@ int cmd_gguf(int argc, char** argv) {
         std::cout << o.dump() << "\n";
         return 0;
     }
-    std::printf("%s  arch=%s  GGUF v%u  %s  %zu tensors  %d layers  data at %llu\n", argv[2], m->architecture.c_str(),
-                m->version, human_bytes(m->file_bytes).c_str(), m->tensors.size(), m->layer_count,
-                static_cast<unsigned long long>(m->data_offset));
+    std::printf("%s  arch=%s  GGUF v%u  %s  %zu tensors  %d layers  data at %llu\n", sanitize_terminal(argv[2]).c_str(),
+                sanitize_terminal(m->architecture).c_str(), m->version, human_bytes(m->file_bytes).c_str(),
+                m->tensors.size(), m->layer_count, static_cast<unsigned long long>(m->data_offset));
     std::map<std::string, std::uint64_t> groups;
     for (const auto& t : m->tensors) groups[t.group] += t.bytes;
     for (const auto& [g, b] : groups) std::printf("  %-7s %s\n", g.c_str(), human_bytes(b).c_str());
@@ -288,7 +288,7 @@ int cmd_attach(int argc, char** argv) {
         if (a.si_url.empty()) return false;
         std::string e;
         if (!fetch_si_health(a.si_url, a.si_token, si, e)) {
-            if (report) std::fprintf(stderr, "Sonder-Inference health: %s\n", e.c_str());
+            if (report) std::fprintf(stderr, "Sonder-Inference health: %s\n", sanitize_terminal(e).c_str());
             return false;
         }
         return true;
