@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -15,7 +16,7 @@ namespace xray {
 
 class Json {
 public:
-    enum class Type { null, boolean, integer, number, string, array, object };
+    enum class Type { null, boolean, integer, uinteger, number, string, array, object };
 
     Json() = default;
     Json(std::nullptr_t) {}
@@ -24,8 +25,24 @@ public:
     Json(long v) : t_(Type::integer), i_(v) {}
     Json(long long v) : t_(Type::integer), i_(v) {}
     Json(unsigned v) : t_(Type::integer), i_(v) {}
-    Json(unsigned long v) : t_(Type::integer), i_(static_cast<long long>(v)) {}
-    Json(unsigned long long v) : t_(Type::integer), i_(static_cast<long long>(v)) {}
+    Json(unsigned long v) {
+        if (v <= static_cast<unsigned long>(std::numeric_limits<long long>::max())) {
+            t_ = Type::integer;
+            i_ = static_cast<long long>(v);
+        } else {
+            t_ = Type::uinteger;
+            u_ = v;
+        }
+    }
+    Json(unsigned long long v) {
+        if (v <= static_cast<unsigned long long>(std::numeric_limits<long long>::max())) {
+            t_ = Type::integer;
+            i_ = static_cast<long long>(v);
+        } else {
+            t_ = Type::uinteger;
+            u_ = v;
+        }
+    }
     Json(double v) : t_(Type::number), d_(v) {}
     Json(const char* s) : t_(Type::string), s_(s) {}
     Json(std::string s) : t_(Type::string), s_(std::move(s)) {}
@@ -46,7 +63,7 @@ public:
     bool is_object() const { return t_ == Type::object; }
     bool is_array() const { return t_ == Type::array; }
     bool is_string() const { return t_ == Type::string; }
-    bool is_number() const { return t_ == Type::integer || t_ == Type::number; }
+    bool is_number() const { return t_ == Type::integer || t_ == Type::uinteger || t_ == Type::number; }
 
     // Object access: set keeps insertion order; a repeated key replaces the value.
     Json& set(const std::string& k, Json v);
@@ -56,8 +73,21 @@ public:
     const std::vector<Json>& items() const { return arr_; }
     const std::vector<std::pair<std::string, Json>>& members() const { return obj_; }
     const std::string& str() const { return s_; }
-    long long as_int() const { return t_ == Type::number ? static_cast<long long>(d_) : i_; }
-    double as_double() const { return t_ == Type::integer ? static_cast<double>(i_) : d_; }
+    long long as_int() const {
+        if (t_ == Type::number) return static_cast<long long>(d_);
+        if (t_ == Type::uinteger) return static_cast<long long>(u_);
+        return i_;
+    }
+    unsigned long long as_uint() const {
+        if (t_ == Type::uinteger) return u_;
+        if (t_ == Type::integer) return static_cast<unsigned long long>(i_);
+        return static_cast<unsigned long long>(d_);
+    }
+    double as_double() const {
+        if (t_ == Type::integer) return static_cast<double>(i_);
+        if (t_ == Type::uinteger) return static_cast<double>(u_);
+        return d_;
+    }
     bool as_bool() const { return b_; }
 
     std::string dump() const;
@@ -69,6 +99,7 @@ private:
     Type t_ = Type::null;
     bool b_ = false;
     long long i_ = 0;
+    unsigned long long u_ = 0;
     double d_ = 0;
     std::string s_;
     std::vector<Json> arr_;

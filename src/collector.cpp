@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <limits>
 
 namespace xray {
 
@@ -205,7 +206,7 @@ void Collector::measure(ModelState& m) {
     const std::uint64_t span = std::min(m.view.bytes, file_end);
     PageMap pm;
     std::string err;
-    if (span == 0 || !probe_->query_pages(m.view.base, span, pm, err)) return;
+    if (span == 0 || !probe_->query_pages(m.view.base, span, pm, err) || pm.flags.empty()) return;
     const std::uint64_t ps = pm.page_size;
     m.measured = true;
     m.numa_pages.clear();
@@ -227,8 +228,13 @@ void Collector::measure(ModelState& m) {
         if (t.bytes == 0 || t.file_offset < m.view.file_offset) continue;
         const std::uint64_t addr = m.view.base + (t.file_offset - m.view.file_offset);
         if (addr < pm.base) continue;
-        const std::uint64_t first = (addr - pm.base) / ps;
-        const std::uint64_t last = std::min<std::uint64_t>((addr + t.bytes - 1 - pm.base) / ps, pm.flags.size() - 1);
+        const std::uint64_t rel_off = addr - pm.base;
+        const std::uint64_t first = rel_off / ps;
+        if (first >= pm.flags.size()) continue;
+        const std::uint64_t max_off = std::numeric_limits<std::uint64_t>::max() - rel_off;
+        const std::uint64_t last =
+            (t.bytes - 1 > max_off) ? pm.flags.size() - 1
+                                    : std::min<std::uint64_t>((rel_off + (t.bytes - 1)) / ps, pm.flags.size() - 1);
         for (std::uint64_t p = first; p <= last && p < pm.flags.size(); ++p) {
             const auto f = pm.flags[static_cast<std::size_t>(p)];
             ++st.pages;
@@ -264,7 +270,7 @@ void Collector::charge_faults(const std::vector<HardFault>& faults) {
                                    [](std::uint64_t o, const GgufTensor& t) { return o < t.file_offset; });
         if (ti == ts.begin()) continue;
         --ti;
-        if (off >= ti->file_offset + ti->bytes) continue;
+        if (off - ti->file_offset >= ti->bytes) continue;
         auto& st = m.tensors[static_cast<std::size_t>(ti - ts.begin())];
         ++st.faults;
         st.fault_bytes += f.bytes;

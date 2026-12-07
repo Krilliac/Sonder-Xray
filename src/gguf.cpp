@@ -253,8 +253,10 @@ bool parse(Source& s, std::uint64_t file_bytes, GgufModel& m, GgufError& err) {
                 if (d != 0 && n > std::numeric_limits<std::uint64_t>::max() / d) overflow = true;
                 n *= d;
             }
-            if (overflow || n % block != 0) return fail(err, "tensor " + t.name + " has a bad shape for its type");
-            t.bytes = n / block * tb;
+            const std::uint64_t blocks = n / block;
+            if (overflow || n % block != 0 || blocks > std::numeric_limits<std::uint64_t>::max() / tb)
+                return fail(err, "tensor " + t.name + " has a bad shape for its type");
+            t.bytes = blocks * tb;
         } else {
             t.size_from_gap = true;
         }
@@ -266,7 +268,7 @@ bool parse(Source& s, std::uint64_t file_bytes, GgufModel& m, GgufError& err) {
         auto& t = m.tensors[i];
         const std::uint64_t next = i + 1 < m.tensors.size() ? m.tensors[i + 1].file_offset : file_bytes;
         if (t.size_from_gap) t.bytes = next - t.file_offset;
-        if (t.file_offset + t.bytes > file_bytes) return fail(err, "tensor " + t.name + " runs past the end of the file");
+        if (t.bytes > file_bytes - t.file_offset) return fail(err, "tensor " + t.name + " runs past the end of the file");
     }
     m.file_bytes = file_bytes;
     return true;

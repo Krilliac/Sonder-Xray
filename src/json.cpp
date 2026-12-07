@@ -1,5 +1,6 @@
 #include "json.hpp"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -56,6 +57,7 @@ void Json::dump_to(std::string& out) const {
         case Type::null: out += "null"; break;
         case Type::boolean: out += b_ ? "true" : "false"; break;
         case Type::integer: out += std::to_string(i_); break;
+        case Type::uinteger: out += std::to_string(u_); break;
         case Type::number: {
             if (!std::isfinite(d_)) {
                 out += "null";
@@ -234,7 +236,16 @@ struct Parser {
             if (real) {
                 out = Json(std::strtod(num.c_str(), &end));
             } else {
-                out = Json(std::strtoll(num.c_str(), &end, 10));
+                errno = 0;
+                const long long iv = std::strtoll(num.c_str(), &end, 10);
+                if (errno == ERANGE && !num.empty() && num[0] != '-') {
+                    errno = 0;
+                    const unsigned long long uv = std::strtoull(num.c_str(), &end, 10);
+                    if (errno == ERANGE) return false;
+                    out = Json(uv);
+                } else {
+                    out = Json(iv);
+                }
             }
             if (!end || *end != '\0') return false;
         }
