@@ -136,20 +136,19 @@ TEST("http: SSE stream with retry, ids and resume") {
     CHECK(resp.find("id: xr-0123456789ab-1\n") != std::string::npos);
 }
 
-TEST("http: malformed resume cursor is rejected with 400") {
+TEST("http: malformed resume cursor replays from retained window") {
     Fixture f;
-    for (const char* path : {"/v1/telemetry/ndjson", "/v1/telemetry/sse"}) {
-        const auto q = request(f.server->port(), std::string("GET ") + path + "?last_event_id=27 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "\r\n\r\n");
-        CHECK(q.rfind("HTTP/1.1 400", 0) == 0);
-        CHECK(q.find("invalid_last_event_id") != std::string::npos);
-        CHECK(q.find("invalid_request_error") != std::string::npos);
-        const auto h = request(f.server->port(), std::string("GET ") + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nLast-Event-ID: 27\r\n\r\n", "\r\n\r\n");
-        CHECK(h.rfind("HTTP/1.1 400", 0) == 0);
-        CHECK(h.find("text/event-stream") == std::string::npos);
-    }
-    // A well-formed id from another instance still replays from the start.
     Json a = Json::object();
     f.hub.emit("xray.attached", a);
+    for (const char* path : {"/v1/telemetry/ndjson", "/v1/telemetry/sse"}) {
+        const auto q = request(f.server->port(), std::string("GET ") + path + "?last_event_id=27 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "xray.attached");
+        CHECK(q.rfind("HTTP/1.1 200", 0) == 0);
+        CHECK(q.find("xray.attached") != std::string::npos);
+        const auto h = request(f.server->port(), std::string("GET ") + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nLast-Event-ID: 27\r\n\r\n", "xray.attached");
+        CHECK(h.rfind("HTTP/1.1 200", 0) == 0);
+        CHECK(h.find("xray.attached") != std::string::npos);
+    }
+    // A well-formed id from another instance still replays from the start.
     const auto ok = request(f.server->port(), "GET /v1/telemetry/ndjson?last_event_id=xr-other-9 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "}\n");
     CHECK(ok.rfind("HTTP/1.1 200", 0) == 0);
     CHECK(ok.find("xray.attached") != std::string::npos);
@@ -716,4 +715,36 @@ TEST("si link: M10-11 fetch_si_health preserves linked models on non-2xx JSON er
         CHECK_EQ(info.models[0].file, std::string("qwen.gguf"));
         CHECK_EQ(info.models[0].model_instance_id, std::string("mi-1"));
     }
+}
+
+TEST("http: M12-06 malformed Last-Event-ID falls back to retained window per Protocol v1") {
+    Fixture f;
+    Json a = Json::object();
+    a.set("x", 1);
+    f.hub.emit("xray.attached", a);
+    f.hub.emit("xray.residency.sample", a, Stream::samples);
+    f.hub.emit("xray.model.mapped", a);
+
+    // Malformed query param and header on both NDJSON and SSE must answer 200 and replay retained window.
+    const auto q_nd = request(f.server->port(),
+                              "GET /v1/telemetry/ndjson?last_event_id=27 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                              "xray.model.mapped");
+    CHECK(q_nd.rfind("HTTP/1.1 200", 0) == 0);
+    CHECK(q_nd.find("xray.attached") != std::string::npos);
+
+    const auto h_sse = request(f.server->port(),
+                               "GET /v1/telemetry/sse HTTP/1.1\r\nHost: 127.0.0.1\r\nLast-Event-ID: 27\r\n\r\n",
+                               "id: xr-0123456789ab-1\n");
+    CHECK(h_sse.rfind("HTTP/1.1 200", 0) == 0);
+    CHECK(h_sse.find("text/event-stream") != std::string::npos);
+    CHECK(h_sse.find("id: xr-0123456789ab-0\n") != std::string::npos);
+
+    // Mixed valid main cursor + malformed member: resumes main stream and replays samples stream.
+    const auto mixed = request(f.server->port(),
+                               "GET /v1/telemetry/sse HTTP/1.1\r\nHost: 127.0.0.1\r\nLast-Event-ID: xr-0123456789ab-0,junk\r\n\r\n",
+                               "id: xr-0123456789ab-1\n");
+    CHECK(mixed.rfind("HTTP/1.1 200", 0) == 0);
+    CHECK(mixed.find("id: xr-0123456789ab-0\n") == std::string::npos);
+    CHECK(mixed.find("id: xr-0123456789ab-s0\n") != std::string::npos);
+    CHECK(mixed.find("id: xr-0123456789ab-1\n") != std::string::npos);
 }
