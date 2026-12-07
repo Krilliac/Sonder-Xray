@@ -532,6 +532,89 @@ TEST("si link: read_ready_file validates loopback URL and pid bounds") {
     }
 }
 
+namespace {
+
+struct ScriptedLoopbackServer {
+    sock_t listen_fd =
+#if defined(_WIN32)
+        INVALID_SOCKET;
+#else
+        -1;
+#endif
+    int port = 0;
+    std::atomic<bool> stop_flag{false};
+    std::mutex mu;
+    std::vector<std::string> responses;
+    std::size_t next_idx = 0;
+    std::thread worker;
+#if defined(_WIN32)
+    bool wsa = false;
+#endif
+
+    explicit ScriptedLoopbackServer(std::vector<std::string> resps) : responses(std::move(resps)) {
+#if defined(_WIN32)
+        WSADATA wd;
+        wsa = (WSAStartup(MAKEWORD(2, 2), &wd) == 0);
+#endif
+        listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || ::listen(listen_fd, 8) != 0)
+            throw std::runtime_error("ScriptedLoopbackServer bind/listen failed");
+        socklen_t sl = sizeof addr;
+        getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &sl);
+        port = ntohs(addr.sin_port);
+        worker = std::thread([this] {
+            while (!stop_flag.load()) {
+                sock_t c = ::accept(listen_fd, nullptr, nullptr);
+#if defined(_WIN32)
+                if (c == INVALID_SOCKET) break;
+                DWORD tv = 1000;
+                setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof tv);
+#else
+                if (c < 0) break;
+                timeval tv{1, 0};
+                setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+#endif
+                char buf[4096];
+                std::string req;
+                while (req.find("\r\n\r\n") == std::string::npos && req.size() < 8192) {
+                    const int n = ::recv(c, buf, sizeof buf, 0);
+                    if (n <= 0) break;
+                    req.append(buf, static_cast<std::size_t>(n));
+                }
+                std::string resp;
+                {
+                    std::lock_guard<std::mutex> l(mu);
+                    if (next_idx < responses.size()) resp = responses[next_idx++];
+                }
+                if (!resp.empty()) ::send(c, resp.data(), static_cast<int>(resp.size()), 0);
+                close_s(c);
+            }
+        });
+    }
+
+    ~ScriptedLoopbackServer() {
+        stop_flag = true;
+#if defined(_WIN32)
+        if (listen_fd != INVALID_SOCKET) closesocket(listen_fd);
+#else
+        if (listen_fd >= 0) {
+            ::shutdown(listen_fd, SHUT_RDWR);
+            ::close(listen_fd);
+        }
+#endif
+        if (worker.joinable()) worker.join();
+#if defined(_WIN32)
+        if (wsa) WSACleanup();
+#endif
+    }
+};
+
+}  // namespace
+
 TEST("http: M10-06 M12-03 enforces loopback Host header to block DNS rebinding") {
     Fixture f;
     const std::string pstr = std::to_string(f.server->port());
@@ -566,4 +649,33 @@ TEST("http: M10-06 M12-03 enforces loopback Host header to block DNS rebinding")
         const auto resp = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: " + host + "\r\n\r\n");
         CHECK(resp.rfind("HTTP/1.1 200", 0) == 0);
     }
+}
+
+TEST("si link: M10-10 rejects overflowing, truncated, and malformed chunked responses") {
+    const std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    ScriptedLoopbackServer srv({
+        // 0: LP64 wraparound payload (2^64 - 20)
+        hdr + "ffffffffffffffec\r\n{\"ok\":1}",
+        // 1: Truncated chunk claiming 0x100 bytes
+        hdr + "100\r\n{\"ok\":1}",
+        // 2: Missing CRLF after chunk payload
+        hdr + "8\r\n{\"ok\":1}XX0\r\n\r\n",
+        // 3: Missing terminating 0\r\n\r\n chunk
+        hdr + "8\r\n{\"ok\":1}\r\n",
+        // 4: Non-hex garbage chunk length
+        hdr + "zz\r\n{\"ok\":1}\r\n0\r\n\r\n",
+        // 5: Valid RFC 9112 chunked response with chunk extension and multiple chunks
+        hdr + "4;ext=val\r\n{\"a\"\r\n6\r\n:1234}\r\n0\r\n\r\n",
+    });
+    const std::string url = "http://127.0.0.1:" + std::to_string(srv.port) + "/v1/sonder/health";
+    std::string err;
+    for (int i = 0; i < 5; ++i) {
+        err.clear();
+        auto r = http_get_json(url, "", err);
+        CHECK(!r.has_value());
+    }
+    err.clear();
+    auto ok = http_get_json(url, "", err);
+    REQUIRE(ok.has_value());
+    CHECK_EQ(ok->get("a")->as_int(), 1234LL);
 }

@@ -25,6 +25,10 @@ struct SiInfo {
 std::optional<Json> http_get_json(const std::string& url, const std::string& token, std::string& err,
                                   int* status = nullptr);
 
+// Decodes an RFC 9112 chunked HTTP body with strict bounds and size limits.
+bool decode_chunked_body(const std::string& body, std::string& out, std::string& err,
+                         std::size_t max_bytes = 16u << 20);
+
 // Reads `serve --ready-file` ({"url","pid","instance_id","api_version"}).
 std::optional<SiInfo> read_ready_file(const std::string& path, std::string& err);
 

@@ -308,20 +308,79 @@ std::optional<Json> http_get_json(const std::string& url, const std::string& tok
     for (auto& c : headers) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (headers.find("transfer-encoding: chunked") != std::string::npos) {
         std::string out;
-        std::size_t p = 0;
-        while (p < body.size()) {
-            const auto eol = body.find("\r\n", p);
-            if (eol == std::string::npos) break;
-            const std::size_t n = std::strtoul(body.substr(p, eol - p).c_str(), nullptr, 16);
-            if (n == 0) break;
-            out += body.substr(eol + 2, n);
-            p = eol + 2 + n + 2;
-        }
+        if (!decode_chunked_body(body, out, err)) return std::nullopt;
         body.swap(out);
     }
     auto j = Json::parse(body, &err);
     if (!j) err = "health is not JSON: " + err;
     return j;
+}
+
+bool decode_chunked_body(const std::string& body, std::string& out, std::string& err, std::size_t max_bytes) {
+    out.clear();
+    std::size_t p = 0;
+    while (p < body.size()) {
+        const auto eol = body.find("\r\n", p);
+        if (eol == std::string::npos) {
+            err = "malformed chunked response: missing chunk size CRLF";
+            return false;
+        }
+        std::size_t size_end = eol;
+        const auto semi = body.find(';', p);
+        if (semi != std::string::npos && semi < size_end) size_end = semi;
+        while (size_end > p && (body[size_end - 1] == ' ' || body[size_end - 1] == '\t')) --size_end;
+        if (size_end == p) {
+            err = "malformed chunked response: empty chunk size";
+            return false;
+        }
+        std::uint64_t n = 0;
+        for (std::size_t i = p; i < size_end; ++i) {
+            const char c = body[i];
+            unsigned digit = 0;
+            if (c >= '0' && c <= '9') digit = static_cast<unsigned>(c - '0');
+            else if (c >= 'a' && c <= 'f') digit = static_cast<unsigned>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') digit = static_cast<unsigned>(c - 'A' + 10);
+            else {
+                err = "malformed chunked response: non-hex chunk size";
+                return false;
+            }
+            if (n > (std::numeric_limits<std::uint64_t>::max() - digit) / 16) {
+                err = "malformed chunked response: chunk size overflow";
+                return false;
+            }
+            n = n * 16 + digit;
+            if (n > max_bytes) {
+                err = "chunked response exceeds size limit";
+                return false;
+            }
+        }
+        const std::size_t data_start = eol + 2;
+        if (n == 0) {
+            // Final 0-length chunk must end with CRLF (empty trailer) or trailer lines ending with CRLFCRLF.
+            if (body.size() - data_start >= 2 && body[data_start] == '\r' && body[data_start + 1] == '\n') return true;
+            if (body.find("\r\n\r\n", data_start) != std::string::npos) return true;
+            err = "malformed chunked response: missing final CRLF";
+            return false;
+        }
+        if (n > body.size() - data_start) {
+            err = "truncated chunked response";
+            return false;
+        }
+        const std::size_t chunk_len = static_cast<std::size_t>(n);
+        if (chunk_len > max_bytes - out.size()) {
+            err = "chunked response exceeds size limit";
+            return false;
+        }
+        if (body.size() - (data_start + chunk_len) < 2 || body[data_start + chunk_len] != '\r' ||
+            body[data_start + chunk_len + 1] != '\n') {
+            err = "malformed chunked response: missing chunk terminator CRLF";
+            return false;
+        }
+        out.append(body, data_start, chunk_len);
+        p = data_start + chunk_len + 2;
+    }
+    err = "truncated chunked response: missing terminating chunk";
+    return false;
 }
 
 void apply_health(const Json& h, SiInfo& info) {
