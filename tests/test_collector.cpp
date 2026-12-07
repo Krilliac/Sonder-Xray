@@ -3,7 +3,9 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <map>
+#include <new>
 #include <optional>
 #include <set>
 
@@ -16,6 +18,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <winioctl.h>
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -97,6 +100,8 @@ public:
     bool live = true;
     std::uint64_t faults = 0;
     bool fail_query = false;  // make query_pages fail
+    std::uint64_t last_query_bytes = 0;
+    std::uint64_t fail_query_above = 0;
     FakeProbe() {
         pi.pid = 4242;
         pi.name = "fake.exe";
@@ -106,7 +111,8 @@ public:
     bool alive() override { return live; }
     std::vector<MappedFile> mapped_files() override { return views; }
     bool query_pages(std::uint64_t base, std::uint64_t bytes, PageMap& pm, std::string& err) override {
-        if (fail_query) {
+        last_query_bytes = bytes;
+        if (fail_query || (fail_query_above && bytes > fail_query_above)) {
             err = "scripted page query failure";
             return false;
         }
@@ -2301,4 +2307,80 @@ TEST("collector: late delivery across re-maps never lets a fresh replay disagree
     CHECK(remaps >= 10);
     CHECK(late_counted >= 5);  // late faults of a live mapping were counted
     CHECK(stale_dropped >= 3);  // and faults from before a mapping was seen were dropped
+}
+
+TEST("collector: M10-05 bounds PageMap query span to tensor end and rejects oversized query_pages") {
+    // Part 1: A sparse .gguf file with small tensors and a 1 GiB logical tail must only query up to tensor end.
+    const std::string path = "xray_m1005_sparse.gguf";
+    const auto data = testgguf::build(page_tensors(2), 4096);
+    REQUIRE(testgguf::write(path, data));
+    const std::uint64_t sparse_size = 1ull << 30;  // 1 GiB logical size, ~12 KiB on disk
+#if defined(_WIN32)
+    {
+        HANDLE h = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        DWORD br = 0;
+        DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &br, nullptr);
+        LARGE_INTEGER li{};
+        li.QuadPart = static_cast<LONGLONG>(sparse_size);
+        REQUIRE(SetFilePointerEx(h, li, nullptr, FILE_BEGIN) != 0);
+        REQUIRE(SetEndOfFile(h) != 0);
+        CloseHandle(h);
+    }
+#else
+    REQUIRE(truncate(path.c_str(), static_cast<off_t>(sparse_size)) == 0);
+#endif
+    {
+        auto fake = std::make_unique<FakeProbe>();
+        FakeProbe* fp = fake.get();
+        fp->fail_query_above = 1ull << 20;  // refuse huge unguarded queries without OOMing the test
+        fp->views.push_back({path, kViewBase, sparse_size, 0});
+        fp->flags.assign(16, kResident);
+        TelemetryHub hub(make_identity("test"), 64);
+        CollectorOptions opts;
+        opts.min_model_bytes = 0;
+        Collector c(std::move(fake), &hub, opts);
+        REQUIRE(c.tick());
+        CHECK(fp->last_query_bytes > 0);
+        CHECK(fp->last_query_bytes <= data.size());
+        const auto ms = c.models();
+        REQUIRE(ms.size() == 1);
+        CHECK(ms[0].measured);
+    }
+    std::remove(path.c_str());
+
+    // Part 2: Direct Probe::query_pages must reject huge spans and overflow without large allocations or std::bad_alloc.
+    std::string err;
+    auto probe = open_probe(self_pid(), err);
+    REQUIRE(probe != nullptr);
+    {
+        PageMap pm;
+        bool ok = true;
+        bool threw = false;
+        std::size_t max_alloc = 0;
+        {
+            check::AllocTracker tr;
+            try {
+                ok = probe->query_pages(0x10000, 128ull << 30, pm, err);  // 128 GiB exceeds cap
+            } catch (const std::bad_alloc&) {
+                threw = true;
+            }
+            max_alloc = tr.max_single();
+        }
+        CHECK(!threw);
+        CHECK(!ok);
+        CHECK(max_alloc < 4096u);
+    }
+    {
+        PageMap pm;
+        bool ok = true;
+        bool threw = false;
+        try {
+            ok = probe->query_pages(std::numeric_limits<std::uint64_t>::max() - 1024, 4096, pm, err);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        CHECK(!threw);
+        CHECK(!ok);
+    }
 }

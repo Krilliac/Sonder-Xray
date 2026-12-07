@@ -11,6 +11,9 @@
 
 namespace xray {
 
+// Hard cap on pages allocated by a single query_pages() call (16M pages = 64 GiB at 4 KiB = 32 MiB PageMap).
+inline constexpr std::uint64_t kMaxQueryPages = 16ull << 20;
+
 struct MappedFile {
     std::string path;            // as the OS reports it, converted to a DOS path on Windows when possible
     std::uint64_t base = 0;      // address of the view in the target process

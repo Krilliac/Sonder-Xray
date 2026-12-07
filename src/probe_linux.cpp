@@ -11,6 +11,8 @@
 #include <cctype>
 #include <cstdio>
 #include <fstream>
+#include <limits>
+#include <new>
 #include <sstream>
 
 #include "probe.hpp"
@@ -72,12 +74,37 @@ public:
 
     bool query_pages(std::uint64_t base, std::uint64_t bytes, PageMap& pm, std::string& err) override {
         const std::uint64_t ps = info_.page_size;
+        if (bytes == 0 || ps == 0) {
+            err = "invalid page query range";
+            return false;
+        }
+        if (bytes > std::numeric_limits<std::uint64_t>::max() - base) {
+            err = "page query range overflow";
+            return false;
+        }
+        const std::uint64_t end_addr = base + bytes;
+        if (end_addr > std::numeric_limits<std::uint64_t>::max() - (ps - 1)) {
+            err = "page query range overflow";
+            return false;
+        }
         const std::uint64_t first = base / ps;
-        const std::uint64_t last = (base + bytes + ps - 1) / ps;
+        const std::uint64_t last = (end_addr + ps - 1) / ps;
+        const std::uint64_t count = last - first;
+        if (count == 0 || count > kMaxQueryPages) {
+            err = "page query span exceeds limit";
+            return false;
+        }
         pm.base = first * ps;
         pm.page_size = ps;
-        pm.flags.assign(static_cast<std::size_t>(last - first), 0);
-        pm.node.assign(pm.flags.size(), 0);
+        try {
+            pm.flags.assign(static_cast<std::size_t>(count), 0);
+            pm.node.assign(pm.flags.size(), 0);
+        } catch (const std::bad_alloc&) {
+            pm.flags.clear();
+            pm.node.clear();
+            err = "out of memory allocating page map";
+            return false;
+        }
         std::vector<std::uint64_t> buf(8192);
         for (std::uint64_t p = first; p < last;) {
             const std::uint64_t n = std::min<std::uint64_t>(buf.size(), last - p);

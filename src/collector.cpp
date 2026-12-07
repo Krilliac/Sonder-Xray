@@ -202,11 +202,21 @@ void Collector::attach_new_models(const std::vector<MappedFile>& views) {
 }
 
 void Collector::measure(ModelState& m) {
-    const std::uint64_t file_end = m.gguf.file_bytes > m.view.file_offset ? m.gguf.file_bytes - m.view.file_offset : 0;
+    std::uint64_t logical_end = m.gguf.file_bytes;
+    if (!m.gguf.tensors.empty()) {
+        std::uint64_t tensor_end = 0;
+        for (const auto& t : m.gguf.tensors) {
+            if (t.file_offset <= m.gguf.file_bytes && t.bytes <= m.gguf.file_bytes - t.file_offset)
+                tensor_end = std::max(tensor_end, t.file_offset + t.bytes);
+        }
+        logical_end = std::min(m.gguf.file_bytes, tensor_end);
+    }
+    const std::uint64_t file_end = logical_end > m.view.file_offset ? logical_end - m.view.file_offset : 0;
     const std::uint64_t span = std::min(m.view.bytes, file_end);
+    if (span == 0 || (opts_.max_measure_bytes > 0 && span > opts_.max_measure_bytes)) return;
     PageMap pm;
     std::string err;
-    if (span == 0 || !probe_->query_pages(m.view.base, span, pm, err) || pm.flags.empty()) return;
+    if (!probe_->query_pages(m.view.base, span, pm, err) || pm.flags.empty()) return;
     const std::uint64_t ps = pm.page_size;
     m.measured = true;
     m.numa_pages.clear();
