@@ -28,6 +28,9 @@ std::optional<Json> http_get_json(const std::string& url, const std::string& tok
 // Reads `serve --ready-file` ({"url","pid","instance_id","api_version"}).
 std::optional<SiInfo> read_ready_file(const std::string& path, std::string& err);
 
+// When elevated, verifies that a PID obtained from --si / --si-ready-file belongs to the current user.
+bool verify_si_target_pid(std::uint32_t pid, std::string& err);
+
 // Fills pid, instance_id and models from a health document.
 void apply_health(const Json& health, SiInfo& info);
 

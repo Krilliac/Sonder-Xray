@@ -82,6 +82,12 @@ std::string read_token(const std::string& path) {
         std::fprintf(stderr, "token file %s is empty or too long\n", path.c_str());
         std::exit(2);
     }
+    for (unsigned char c : t) {
+        if (c <= 0x20 || c >= 0x7f) {
+            std::fprintf(stderr, "token file %s contains invalid whitespace or control characters\n", path.c_str());
+            std::exit(2);
+        }
+    }
     return t;
 }
 
@@ -229,6 +235,8 @@ int cmd_attach(int argc, char** argv) {
             std::fprintf(stderr, "%s\n", err.c_str());
             return 1;
         }
+        if (!err.empty()) std::fprintf(stderr, "warning: %s\n", err.c_str());
+        err.clear();
         si = *r;
         if (a.si_url.empty()) a.si_url = si.url;
     }
@@ -246,7 +254,12 @@ int cmd_attach(int argc, char** argv) {
     };
     refresh_si(true);
 
+    const bool pid_from_si = !a.pid && si.pid != 0;
     std::uint32_t pid = a.pid ? a.pid : si.pid;
+    if (pid_from_si && !verify_si_target_pid(pid, err)) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return 1;
+    }
     if (!pid) {
         const std::string name = a.name.empty() ? "sonder-infer" : a.name;
         const auto pids = find_processes(name);

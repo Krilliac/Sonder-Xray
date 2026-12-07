@@ -30,6 +30,11 @@ inline void fail(const char* file, int line, const std::string& what) {
     std::fprintf(stderr, "  %s:%d: %s\n", file, line, what.c_str());
     ++failures();
 }
+struct AllocTracker {
+    AllocTracker();
+    ~AllocTracker();
+    std::size_t max_single() const;
+};
 }  // namespace check
 
 #define XR_CAT2(a, b) a##b

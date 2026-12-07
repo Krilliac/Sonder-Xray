@@ -18,10 +18,14 @@ static void close_sock(sock_t s) { closesocket(s); }
 static constexpr int kSendFlags = 0;
 #else
 #include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 using sock_t = int;
 #define XRAY_BAD_SOCK (-1)
@@ -37,13 +41,98 @@ std::string lower(std::string s) {
     return s;
 }
 
-bool send_all(sock_t s, const std::string& data) {
+void set_socket_timeouts(sock_t s, int timeout_ms) {
+    const int ms = std::max(1, timeout_ms);
+#if defined(_WIN32)
+    DWORD tv = static_cast<DWORD>(ms);
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof tv);
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof tv);
+#else
+    timeval tv{};
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+#endif
+}
+
+void set_nonblocking(sock_t s) {
+#if defined(_WIN32)
+    u_long on = 1;
+    ioctlsocket(s, FIONBIO, &on);
+#else
+    const int flags = ::fcntl(s, F_GETFL, 0);
+    if (flags >= 0) ::fcntl(s, F_SETFL, flags | O_NONBLOCK);
+#endif
+}
+
+bool io_would_block() {
+#if defined(_WIN32)
+    const int e = WSAGetLastError();
+    return e == WSAEWOULDBLOCK || e == WSAEINTR;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+#endif
+}
+
+bool wait_io(sock_t s, bool for_write, const std::atomic<bool>& running,
+             std::chrono::steady_clock::time_point deadline) {
+    while (running.load()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        const int slice = static_cast<int>(std::clamp<long long>(rem, 1, 50));
+#if defined(_WIN32)
+        WSAPOLLFD pfd{};
+        pfd.fd = s;
+        pfd.events = for_write ? POLLWRNORM : POLLRDNORM;
+        const int rc = WSAPoll(&pfd, 1, slice);
+#else
+        pollfd pfd{};
+        pfd.fd = s;
+        pfd.events = for_write ? POLLOUT : POLLIN;
+        const int rc = ::poll(&pfd, 1, slice);
+#endif
+        if (!running.load()) return false;
+        if (rc > 0) {
+            if (for_write) {
+                if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+#if defined(_WIN32)
+                if (pfd.revents & POLLWRNORM) return true;
+#else
+                if (pfd.revents & POLLOUT) return true;
+#endif
+            } else {
+                return true;
+            }
+        } else if (rc < 0) {
+#if !defined(_WIN32)
+            if (errno == EINTR) continue;
+#endif
+            return false;
+        }
+    }
+    return false;
+}
+
+bool send_all(sock_t s, const std::string& data, const std::atomic<bool>& running, int timeout_ms) {
+    const auto window = std::chrono::milliseconds(std::max(1, timeout_ms));
+    auto deadline = std::chrono::steady_clock::now() + window;
     std::size_t off = 0;
     while (off < data.size()) {
-        const int n = ::send(s, data.data() + off, static_cast<int>(std::min<std::size_t>(data.size() - off, 1 << 20)),
-                             kSendFlags);
-        if (n <= 0) return false;
-        off += static_cast<std::size_t>(n);
+        if (!running.load()) return false;
+        const int chunk = static_cast<int>(std::min<std::size_t>(data.size() - off, 1u << 16));
+        const int n = ::send(s, data.data() + off, chunk, kSendFlags);
+        if (n > 0) {
+            off += static_cast<std::size_t>(n);
+            deadline = std::chrono::steady_clock::now() + window;
+            continue;
+        }
+        if (n < 0 && io_would_block()) {
+            if (!wait_io(s, /*for_write=*/true, running, deadline)) return false;
+            continue;
+        }
+        return false;
     }
     return true;
 }
@@ -87,14 +176,24 @@ std::string url_decode(const std::string& s) {
     return o;
 }
 
-bool read_request(sock_t s, Request& r) {
+bool read_request(sock_t s, Request& r, const std::atomic<bool>& running, int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
     std::string buf;
     char tmp[2048];
     while (buf.find("\r\n\r\n") == std::string::npos) {
+        if (!running.load()) return false;
         if (buf.size() > 16384) return false;
         const int n = ::recv(s, tmp, sizeof tmp, 0);
-        if (n <= 0) return false;
-        buf.append(tmp, static_cast<std::size_t>(n));
+        if (n > 0) {
+            buf.append(tmp, static_cast<std::size_t>(n));
+            continue;
+        }
+        if (n == 0) return false;
+        if (io_would_block()) {
+            if (!wait_io(s, /*for_write=*/false, running, deadline)) return false;
+            continue;
+        }
+        return false;
     }
     const auto end = buf.find("\r\n\r\n");
     std::size_t p = buf.find("\r\n");
@@ -131,6 +230,7 @@ const char* reason(int code) {
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 429: return "Too Many Requests";
+        case 503: return "Service Unavailable";
         default: return "Error";
     }
 }
@@ -169,6 +269,15 @@ bool HttpServer::start(std::string& err) {
         err = "WSAStartup failed";
         return false;
     }
+    wsa_started_ = true;
+    auto cleanup_wsa = [&] {
+        if (wsa_started_) {
+            wsa_started_ = false;
+            WSACleanup();
+        }
+    };
+#else
+    auto cleanup_wsa = [] {};
 #endif
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
@@ -177,12 +286,14 @@ bool HttpServer::start(std::string& err) {
     addrinfo* res = nullptr;
     const std::string port = std::to_string(opts_.port);
     if (getaddrinfo(opts_.host.c_str(), port.c_str(), &hints, &res) != 0 || !res) {
+        cleanup_wsa();
         err = "bad listen address " + opts_.host + " (give a numeric IP, for example 127.0.0.1)";
         return false;
     }
     sock_t s = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (s == XRAY_BAD_SOCK) {
         freeaddrinfo(res);
+        cleanup_wsa();
         err = "socket() failed";
         return false;
     }
@@ -196,6 +307,7 @@ bool HttpServer::start(std::string& err) {
     if (::bind(s, res->ai_addr, static_cast<int>(res->ai_addrlen)) != 0 || ::listen(s, 16) != 0) {
         freeaddrinfo(res);
         close_sock(s);
+        cleanup_wsa();
         err = "cannot listen on " + opts_.host + ":" + port + " (port in use?)";
         return false;
     }
@@ -211,39 +323,135 @@ bool HttpServer::start(std::string& err) {
     return true;
 }
 
+void HttpServer::reap_finished() {
+    std::vector<std::unique_ptr<ClientSlot>> finished;
+    {
+        std::lock_guard<std::mutex> l(conn_mu_);
+        for (auto it = workers_.begin(); it != workers_.end();) {
+            if ((*it)->done) {
+                finished.push_back(std::move(*it));
+                it = workers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto& w : finished) {
+        if (w->thread.joinable()) w->thread.join();
+    }
+}
+
 void HttpServer::stop() {
-    if (!running_.exchange(false)) return;
-    hub_.shutdown();
-    const sock_t s = static_cast<sock_t>(listen_fd_);
+    if (!running_.exchange(false)) {
 #if defined(_WIN32)
-    closesocket(s);
-#else
-    ::shutdown(s, SHUT_RDWR);
-    ::close(s);
+        if (wsa_started_) {
+            wsa_started_ = false;
+            WSACleanup();
+        }
 #endif
-    if (acceptor_.joinable()) acceptor_.join();
-    for (int i = 0; i < 400 && active_.load() > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return;
+    }
+    hub_.shutdown();
+    if (listen_fd_ != -1) {
+        const sock_t s = static_cast<sock_t>(listen_fd_);
 #if defined(_WIN32)
-    WSACleanup();
+        closesocket(s);
+#else
+        ::shutdown(s, SHUT_RDWR);
+        ::close(s);
+#endif
+    }
+    if (acceptor_.joinable()) acceptor_.join();
+    listen_fd_ = -1;
+    // No new workers can be spawned once acceptor_ has joined.
+    std::vector<std::unique_ptr<ClientSlot>> remaining;
+    {
+        std::lock_guard<std::mutex> l(conn_mu_);
+        for (auto& w : workers_) {
+            if (w->fd != -1) {
+                const sock_t cs = static_cast<sock_t>(w->fd);
+#if defined(_WIN32)
+                ::shutdown(cs, SD_BOTH);
+#else
+                ::shutdown(cs, SHUT_RDWR);
+#endif
+            }
+        }
+        remaining.swap(workers_);
+    }
+    for (auto& w : remaining) {
+        if (w->thread.joinable()) w->thread.join();
+    }
+#if defined(_WIN32)
+    if (wsa_started_) {
+        wsa_started_ = false;
+        WSACleanup();
+    }
 #endif
 }
 
 void HttpServer::accept_loop() {
+    static const std::string kBusyResp = [] {
+        const std::string body =
+            R"({"error":{"message":"connection limit reached","type":"invalid_request_error","code":"too_many_connections","param":null}})";
+        return "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: " +
+               std::to_string(body.size()) +
+               "\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n" + body;
+    }();
+    const int max_conn = std::max(1, opts_.max_connections);
+    const sock_t listen_s = static_cast<sock_t>(listen_fd_);
     while (running_) {
-        const sock_t c = ::accept(static_cast<sock_t>(listen_fd_), nullptr, nullptr);
+        const sock_t c = ::accept(listen_s, nullptr, nullptr);
         if (c == XRAY_BAD_SOCK) {
             if (!running_) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
+        reap_finished();
+        if (!running_) {
+            close_sock(c);
+            break;
+        }
+        if (active_.load() >= max_conn) {
+            set_nonblocking(c);
+            ::send(c, kBusyResp.data(), static_cast<int>(kBusyResp.size()), kSendFlags);
+            close_sock(c);
+            continue;
+        }
         int one = 1;
         setsockopt(c, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof one);
+        set_socket_timeouts(c, opts_.io_timeout_ms);
+        set_nonblocking(c);
+        auto slot = std::make_unique<ClientSlot>();
+        slot->fd = static_cast<std::intptr_t>(c);
+        ClientSlot* raw = slot.get();
         ++active_;
-        std::thread([this, c] {
-            handle(static_cast<std::intptr_t>(c));
-            close_sock(c);
+        try {
+            std::lock_guard<std::mutex> l(conn_mu_);
+            if (!running_) {
+                --active_;
+                close_sock(c);
+                break;
+            }
+            workers_.reserve(workers_.size() + 1);
+            slot->thread = std::thread([this, raw, c] {
+                handle(static_cast<std::intptr_t>(c));
+                {
+                    std::lock_guard<std::mutex> lk(conn_mu_);
+                    raw->fd = -1;
+                }
+                close_sock(c);
+                --active_;
+                {
+                    std::lock_guard<std::mutex> lk(conn_mu_);
+                    raw->done = true;
+                }
+            });
+            workers_.push_back(std::move(slot));
+        } catch (...) {
             --active_;
-        }).detach();
+            close_sock(c);
+        }
     }
 }
 
@@ -310,7 +518,7 @@ Json HttpServer::discovery() const {
 void HttpServer::handle(std::intptr_t fd) {
     const sock_t s = static_cast<sock_t>(fd);
     Request req;
-    if (!read_request(s, req)) return;
+    if (!read_request(s, req, running_, opts_.io_timeout_ms)) return;
 
     const std::string origin = req.header("origin");
     bool origin_ok = true;
@@ -324,7 +532,7 @@ void HttpServer::handle(std::intptr_t fd) {
         if (!type.empty()) h += "Content-Type: " + type + "\r\n";
         h += "Content-Length: " + std::to_string(body.size()) + "\r\nCache-Control: no-store\r\nConnection: close\r\n";
         h += "X-Content-Type-Options: nosniff\r\n" + cors + extra + "\r\n";
-        send_all(s, h + body);
+        send_all(s, h + body, running_, opts_.io_timeout_ms);
     };
     auto error = [&](int code, const std::string& kind, const std::string& msg, const std::string& extra = "") {
         Json e = Json::object();
@@ -386,10 +594,11 @@ void HttpServer::handle(std::intptr_t fd) {
     h += sse ? "text/event-stream; charset=utf-8" : "application/x-ndjson";
     h += "\r\nCache-Control: no-store\r\nConnection: close\r\nX-Accel-Buffering: no\r\n" + cors + "\r\n";
     if (sse) h += "retry: 2000\n\n";
-    if (!send_all(s, h)) return;
+    if (!send_all(s, h, running_, opts_.io_timeout_ms)) return;
 
     while (running_) {
         auto batch = hub_.next(cur, opts_.keepalive_ms);
+        if (!running_) return;
         std::string out;
         if (sse)
             for (const auto& c : batch.comments) out += ": " + c + "\n\n";
@@ -398,7 +607,7 @@ void HttpServer::handle(std::intptr_t fd) {
             else out += e.line + "\n";
         }
         if (out.empty()) out = sse ? ": keepalive\n\n" : "\n";
-        if (!send_all(s, out)) return;
+        if (!send_all(s, out, running_, opts_.io_timeout_ms)) return;
     }
 }
 
