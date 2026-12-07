@@ -4,19 +4,29 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <sstream>
+#include <limits>
 #include <thread>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
+#include <aclapi.h>
+#include "winutil.hpp"
 #else
+#include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 #endif
@@ -35,65 +45,242 @@ struct WsaInit {
     }
     ~WsaInit() { WSACleanup(); }
 };
+
+bool get_token_user_sid(HANDLE tok, std::vector<unsigned char>& buf, PSID& sid) {
+    DWORD needed = 0;
+    GetTokenInformation(tok, TokenUser, nullptr, 0, &needed);
+    if (needed == 0) return false;
+    buf.resize(needed);
+    if (!GetTokenInformation(tok, TokenUser, buf.data(), needed, &needed)) return false;
+    sid = reinterpret_cast<TOKEN_USER*>(buf.data())->User.Sid;
+    return sid != nullptr;
+}
+
+bool current_process_elevated() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    TOKEN_ELEVATION el{};
+    DWORD len = 0;
+    const bool elevated =
+        GetTokenInformation(tok, TokenElevation, &el, sizeof el, &len) && el.TokenIsElevated != 0;
+    CloseHandle(tok);
+    return elevated;
+}
+
+bool current_user_sid(std::vector<unsigned char>& buf, PSID& sid) {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    const bool ok = get_token_user_sid(tok, buf, sid);
+    CloseHandle(tok);
+    return ok;
+}
+
+bool is_trusted_ready_owner(PSID owner, PSID self_sid) {
+    if (!owner) return false;
+    if (self_sid && EqualSid(owner, self_sid)) return true;
+    if (IsWellKnownSid(owner, WinBuiltinAdministratorsSid)) return true;
+    if (IsWellKnownSid(owner, WinLocalSystemSid)) return true;
+    return false;
+}
 #else
 using sock_t = int;
 const sock_t kBad = -1;
 void close_sock(sock_t s) { ::close(s); }
 #endif
 
-bool is_loopback(const std::string& host) {
-    return host == "127.0.0.1" || host == "localhost" || host == "::1" || host.rfind("127.", 0) == 0;
+constexpr std::size_t kMaxReadyFileBytes = 65536;
+
+bool has_ctl_or_space(const std::string& s) {
+    for (unsigned char c : s) {
+        if (c <= 0x20 || c >= 0x7f) return true;
+    }
+    return false;
 }
+
+std::string lower_ascii(std::string s) {
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool is_loopback_ipv4(const in_addr& addr) { return (ntohl(addr.s_addr) >> 24) == 127; }
+
+bool is_loopback_sockaddr(const sockaddr* sa) {
+    if (!sa) return false;
+    if (sa->sa_family == AF_INET) {
+        const auto* in4 = reinterpret_cast<const sockaddr_in*>(sa);
+        return is_loopback_ipv4(in4->sin_addr);
+    }
+    if (sa->sa_family == AF_INET6) {
+        const auto* in6 = reinterpret_cast<const sockaddr_in6*>(sa);
+        return IN6_IS_ADDR_LOOPBACK(&in6->sin6_addr) != 0;
+    }
+    return false;
+}
+
+bool valid_port_str(const std::string& port) {
+    if (port.empty() || port.size() > 5) return false;
+    unsigned long v = 0;
+    for (char ch : port) {
+        if (ch < '0' || ch > '9') return false;
+        v = v * 10 + static_cast<unsigned long>(ch - '0');
+    }
+    return v >= 1 && v <= 65535;
+}
+
+struct ParsedLoopbackUrl {
+    std::string host;
+    std::string port;
+    std::string host_header;
+    std::string origin;
+    std::string path;
+    bool is_localhost = false;
+};
+
+bool parse_loopback_url(const std::string& url, ParsedLoopbackUrl& out, std::string& err, bool allow_path) {
+    if (url.empty() || has_ctl_or_space(url)) {
+        err = "invalid --si URL (contains whitespace or control characters)";
+        return false;
+    }
+    if (url.rfind("http://", 0) != 0) {
+        err = "only http:// loopback URLs are supported for --si";
+        return false;
+    }
+    const std::string rest = url.substr(7);
+    if (rest.find('#') != std::string::npos) {
+        err = "invalid --si URL (fragment not allowed)";
+        return false;
+    }
+    const auto slash = rest.find('/');
+    const std::string hostport = rest.substr(0, slash);
+    const std::string path = slash == std::string::npos ? "/" : rest.substr(slash);
+    if (hostport.empty() || hostport.find_first_of("@?#\\") != std::string::npos) {
+        err = "invalid host in --si URL";
+        return false;
+    }
+    if (!allow_path && path != "/") {
+        err = "ready file url must not include a path or query";
+        return false;
+    }
+
+    std::string host;
+    std::string port = "80";
+    bool explicit_port = false;
+    bool is_ipv6 = false;
+    bool is_localhost = false;
+
+    if (hostport[0] == '[') {
+        const auto rb = hostport.find(']');
+        if (rb == std::string::npos) {
+            err = "malformed IPv6 host in --si URL";
+            return false;
+        }
+        host = hostport.substr(1, rb - 1);
+        if (rb + 1 < hostport.size()) {
+            if (hostport[rb + 1] != ':') {
+                err = "malformed IPv6 host in --si URL";
+                return false;
+            }
+            port = hostport.substr(rb + 2);
+            explicit_port = true;
+        }
+        in6_addr v6{};
+        if (inet_pton(AF_INET6, host.c_str(), &v6) != 1 || IN6_IS_ADDR_LOOPBACK(&v6) == 0) {
+            err = "--si must point at a loopback address (plain HTTP)";
+            return false;
+        }
+        is_ipv6 = true;
+    } else {
+        if (hostport.find('[') != std::string::npos || hostport.find(']') != std::string::npos) {
+            err = "invalid host in --si URL";
+            return false;
+        }
+        const auto c = hostport.rfind(':');
+        if (c != std::string::npos) {
+            host = hostport.substr(0, c);
+            port = hostport.substr(c + 1);
+            explicit_port = true;
+        } else {
+            host = hostport;
+        }
+        if (lower_ascii(host) == "localhost") {
+            host = "localhost";
+            is_localhost = true;
+        } else {
+            in_addr v4{};
+            if (inet_pton(AF_INET, host.c_str(), &v4) != 1 || !is_loopback_ipv4(v4)) {
+                err = "--si must point at a loopback address (plain HTTP)";
+                return false;
+            }
+        }
+    }
+
+    if (!valid_port_str(port)) {
+        err = "invalid port in --si URL";
+        return false;
+    }
+
+    out.host = host;
+    out.port = port;
+    out.host_header = (is_ipv6 ? "[" + host + "]" : host) + (explicit_port ? ":" + port : "");
+    out.origin = "http://" + out.host_header;
+    out.path = path;
+    out.is_localhost = is_localhost;
+    return true;
+}
+
 }  // namespace
 
 std::optional<Json> http_get_json(const std::string& url, const std::string& token, std::string& err, int* status) {
 #if defined(_WIN32)
     WsaInit wsa;
 #endif
-    if (url.rfind("http://", 0) != 0) {
-        err = "only http:// loopback URLs are supported for --si";
+    if (has_ctl_or_space(token)) {
+        err = "invalid --si bearer token (contains whitespace or control characters)";
         return std::nullopt;
     }
-    std::string rest = url.substr(7);
-    const auto slash = rest.find('/');
-    std::string hostport = rest.substr(0, slash);
-    const std::string path = slash == std::string::npos ? "/" : rest.substr(slash);
-    std::string host = hostport, port = "80";
-    if (!hostport.empty() && hostport[0] == '[') {
-        const auto rb = hostport.find(']');
-        host = hostport.substr(1, rb - 1);
-        if (rb + 1 < hostport.size() && hostport[rb + 1] == ':') port = hostport.substr(rb + 2);
-    } else if (const auto c = hostport.rfind(':'); c != std::string::npos) {
-        host = hostport.substr(0, c);
-        port = hostport.substr(c + 1);
-    }
-    if (!is_loopback(host)) {
-        err = "--si must point at a loopback address (plain HTTP)";
-        return std::nullopt;
-    }
+    ParsedLoopbackUrl parsed;
+    if (!parse_loopback_url(url, parsed, err, /*allow_path=*/true)) return std::nullopt;
+
     addrinfo hints{};
     hints.ai_socktype = SOCK_STREAM;
+    if (!parsed.is_localhost) hints.ai_flags = AI_NUMERICHOST;
     addrinfo* res = nullptr;
-    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) {
-        err = "cannot resolve " + host;
+    if (getaddrinfo(parsed.host.c_str(), parsed.port.c_str(), &hints, &res) != 0 || !res) {
+        err = "cannot resolve " + parsed.host;
         return std::nullopt;
     }
-    sock_t s = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (s == kBad || ::connect(s, res->ai_addr, static_cast<int>(res->ai_addrlen)) != 0) {
-        freeaddrinfo(res);
-        if (s != kBad) close_sock(s);
-        err = "cannot connect to " + hostport;
-        return std::nullopt;
+    for (addrinfo* rp = res; rp; rp = rp->ai_next) {
+        if (!is_loopback_sockaddr(rp->ai_addr)) {
+            freeaddrinfo(res);
+            err = "--si must point at a loopback address (plain HTTP)";
+            return std::nullopt;
+        }
+    }
+    sock_t s = kBad;
+    for (addrinfo* rp = res; rp; rp = rp->ai_next) {
+        sock_t cand = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (cand == kBad) continue;
+        if (::connect(cand, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) == 0) {
+            s = cand;
+            break;
+        }
+        close_sock(cand);
     }
     freeaddrinfo(res);
+    if (s == kBad) {
+        err = "cannot connect to " + parsed.host_header;
+        return std::nullopt;
+    }
 #if defined(_WIN32)
     DWORD tv = 5000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof tv);
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof tv);
 #else
     timeval tv{5, 0};
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 #endif
-    std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostport +
+    std::string req = "GET " + parsed.path + " HTTP/1.1\r\nHost: " + parsed.host_header +
                       "\r\nAccept: application/json\r\nConnection: close\r\n";
     if (!token.empty()) req += "Authorization: Bearer " + token + "\r\n";
     req += "\r\n";
@@ -140,7 +327,11 @@ std::optional<Json> http_get_json(const std::string& url, const std::string& tok
 void apply_health(const Json& h, SiInfo& info) {
     if (const Json* id = h.get("instance_id"); id && id->is_string()) info.instance_id = id->str();
     if (const Json* p = h.get("process"); p && p->is_object())
-        if (const Json* pid = p->get("pid"); pid && pid->is_number()) info.pid = static_cast<std::uint32_t>(pid->as_int());
+        if (const Json* pid = p->get("pid"); pid && pid->is_number()) {
+            const long long v = pid->as_int();
+            if (v > 0 && v <= static_cast<long long>(std::numeric_limits<std::uint32_t>::max()))
+                info.pid = static_cast<std::uint32_t>(v);
+        }
     info.models.clear();
     if (const Json* ms = h.get("models"); ms && ms->is_array()) {
         for (const auto& m : ms->items()) {
@@ -163,27 +354,173 @@ void apply_health(const Json& h, SiInfo& info) {
 std::optional<SiInfo> read_ready_file(const std::string& path, std::string& err) {
     // SI writes it by atomic rename; on Windows a reader can briefly hit a
     // sharing violation, so retry the open (docs/SERVER.md, --ready-file).
+    std::string raw;
+    bool opened = false;
     for (int attempt = 0; attempt < 20; ++attempt) {
-        std::ifstream f(path, std::ios::binary);
-        if (f) {
-            std::stringstream ss;
-            ss << f.rdbuf();
-            auto j = Json::parse(ss.str(), &err);
-            if (!j) return std::nullopt;
-            SiInfo info;
-            if (const Json* u = j->get("url"); u && u->is_string()) info.url = u->str();
-            if (const Json* p = j->get("pid"); p && p->is_number()) info.pid = static_cast<std::uint32_t>(p->as_int());
-            if (const Json* i = j->get("instance_id"); i && i->is_string()) info.instance_id = i->str();
-            if (!info.pid) {
-                err = "ready file has no pid";
+#if defined(_WIN32)
+        const HANDLE h = CreateFileW(widen(path).c_str(), GENERIC_READ,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                     FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            opened = true;
+            if (GetFileType(h) != FILE_TYPE_DISK) {
+                CloseHandle(h);
+                err = "ready file must be a regular disk file";
                 return std::nullopt;
             }
-            return info;
+            if (current_process_elevated()) {
+                PSID owner_sid = nullptr;
+                PSECURITY_DESCRIPTOR sd = nullptr;
+                std::vector<unsigned char> self_buf;
+                PSID self_sid = nullptr;
+                const bool have_self = current_user_sid(self_buf, self_sid);
+                const DWORD sr = GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner_sid, nullptr,
+                                                 nullptr, nullptr, &sd);
+                const bool trusted = sr == ERROR_SUCCESS && have_self && is_trusted_ready_owner(owner_sid, self_sid);
+                if (sd) LocalFree(sd);
+                if (!trusted) {
+                    CloseHandle(h);
+                    err = "ready file is not owned by the current user or Administrators";
+                    return std::nullopt;
+                }
+            }
+            LARGE_INTEGER sz{};
+            if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 ||
+                static_cast<std::uint64_t>(sz.QuadPart) > kMaxReadyFileBytes) {
+                CloseHandle(h);
+                err = "ready file is too large or unreadable";
+                return std::nullopt;
+            }
+            raw.resize(static_cast<std::size_t>(sz.QuadPart));
+            std::size_t off = 0;
+            while (off < raw.size()) {
+                DWORD got = 0;
+                if (!ReadFile(h, raw.data() + off, static_cast<DWORD>(raw.size() - off), &got, nullptr) || got == 0) {
+                    CloseHandle(h);
+                    err = "cannot read ready file";
+                    return std::nullopt;
+                }
+                off += got;
+            }
+            CloseHandle(h);
+            break;
         }
+#else
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            opened = true;
+            struct stat st {};
+            if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+                static_cast<std::uint64_t>(st.st_size) > kMaxReadyFileBytes) {
+                ::close(fd);
+                err = "ready file must be a small regular file";
+                return std::nullopt;
+            }
+            if (geteuid() == 0) {
+                const bool owner_ok = (st.st_uid == getuid() || st.st_uid == 0);
+                const bool perms_ok = (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+                if (!owner_ok || !perms_ok) {
+                    ::close(fd);
+                    err = "ready file has untrusted ownership or permissions";
+                    return std::nullopt;
+                }
+            }
+            raw.resize(static_cast<std::size_t>(st.st_size));
+            std::size_t off = 0;
+            while (off < raw.size()) {
+                const ssize_t got = ::read(fd, raw.data() + off, raw.size() - off);
+                if (got <= 0) {
+                    ::close(fd);
+                    err = "cannot read ready file";
+                    return std::nullopt;
+                }
+                off += static_cast<std::size_t>(got);
+            }
+            ::close(fd);
+            break;
+        }
+#endif
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    err = "cannot open ready file " + path;
-    return std::nullopt;
+    if (!opened) {
+        err = "cannot open ready file " + path;
+        return std::nullopt;
+    }
+
+    auto j = Json::parse(raw, &err);
+    if (!j) return std::nullopt;
+    SiInfo info;
+    if (const Json* u = j->get("url"); u && u->is_string()) {
+        if (!u->str().empty()) {
+            ParsedLoopbackUrl parsed;
+            if (!parse_loopback_url(u->str(), parsed, err, /*allow_path=*/false)) return std::nullopt;
+            info.url = parsed.origin;
+        }
+    }
+    if (const Json* p = j->get("pid"); p && p->is_number()) {
+        const long long v = p->as_int();
+        if (v <= 0 || v > static_cast<long long>(std::numeric_limits<std::uint32_t>::max())) {
+            err = "ready file has invalid pid";
+            return std::nullopt;
+        }
+        info.pid = static_cast<std::uint32_t>(v);
+    }
+    if (const Json* i = j->get("instance_id"); i && i->is_string()) info.instance_id = i->str();
+    if (!info.pid) {
+        err = "ready file has no pid";
+        return std::nullopt;
+    }
+    return info;
+}
+
+bool verify_si_target_pid(std::uint32_t pid, std::string& err) {
+#if defined(_WIN32)
+    if (!current_process_elevated()) return true;
+    std::vector<unsigned char> self_buf;
+    PSID self_sid = nullptr;
+    if (!current_user_sid(self_buf, self_sid)) {
+        err = "cannot verify current user SID for elevated attach";
+        return false;
+    }
+    const HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hp) {
+        err = "cannot query owner of pid " + std::to_string(pid) + " from --si/--si-ready-file: " + last_error_text();
+        return false;
+    }
+    HANDLE ptok = nullptr;
+    if (!OpenProcessToken(hp, TOKEN_QUERY, &ptok)) {
+        CloseHandle(hp);
+        err = "cannot verify owner of pid " + std::to_string(pid) +
+              " from --si/--si-ready-file (pass --pid explicitly to override)";
+        return false;
+    }
+    std::vector<unsigned char> target_buf;
+    PSID target_sid = nullptr;
+    const bool ok = get_token_user_sid(ptok, target_buf, target_sid) && EqualSid(target_sid, self_sid);
+    CloseHandle(ptok);
+    CloseHandle(hp);
+    if (!ok) {
+        err = "refusing to attach elevated X-ray to pid " + std::to_string(pid) +
+              " from --si/--si-ready-file: process does not belong to the current user (pass --pid explicitly to "
+              "override)";
+        return false;
+    }
+    return true;
+#else
+    if (geteuid() != 0) return true;
+    struct stat st {};
+    const std::string proc_path = "/proc/" + std::to_string(pid);
+    if (::stat(proc_path.c_str(), &st) != 0) {
+        err = "cannot verify owner of pid " + std::to_string(pid) + " from --si/--si-ready-file";
+        return false;
+    }
+    if (st.st_uid != getuid() && st.st_uid != geteuid()) {
+        err = "refusing to attach root X-ray to pid " + std::to_string(pid) +
+              " from --si/--si-ready-file: process belongs to another user (pass --pid explicitly to override)";
+        return false;
+    }
+    return true;
+#endif
 }
 
 }  // namespace xray

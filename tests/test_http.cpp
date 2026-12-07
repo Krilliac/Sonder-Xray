@@ -1,12 +1,17 @@
 // Real-socket tests of the producer endpoints.
+#include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 
 #include "check.hpp"
 #include "http_server.hpp"
 #include "json.hpp"
+#include "si_link.hpp"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -195,4 +200,213 @@ TEST("http: unknown route and method") {
     CHECK(request(f.server->port(), "GET /nope HTTP/1.1\r\nHost: x\r\n\r\n").rfind("HTTP/1.1 404", 0) == 0);
     CHECK(request(f.server->port(), "POST /v1/xray/health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
               .rfind("HTTP/1.1 405", 0) == 0);
+}
+
+namespace {
+
+struct TinyLoopbackServer {
+    sock_t listen_fd =
+#if defined(_WIN32)
+        INVALID_SOCKET;
+#else
+        -1;
+#endif
+    int port = 0;
+    std::atomic<bool> stop_flag{false};
+    std::atomic<int> accepts{0};
+    std::mutex mu;
+    std::string last_request;
+    std::thread worker;
+#if defined(_WIN32)
+    bool wsa = false;
+#endif
+
+    TinyLoopbackServer() {
+#if defined(_WIN32)
+        WSADATA wd;
+        wsa = (WSAStartup(MAKEWORD(2, 2), &wd) == 0);
+#endif
+        listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || ::listen(listen_fd, 8) != 0)
+            throw std::runtime_error("TinyLoopbackServer bind/listen failed");
+        socklen_t sl = sizeof addr;
+        getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &sl);
+        port = ntohs(addr.sin_port);
+        worker = std::thread([this] {
+            while (!stop_flag.load()) {
+                sock_t c = ::accept(listen_fd, nullptr, nullptr);
+#if defined(_WIN32)
+                if (c == INVALID_SOCKET) break;
+                DWORD tv = 1000;
+                setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof tv);
+#else
+                if (c < 0) break;
+                timeval tv{1, 0};
+                setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+#endif
+                ++accepts;
+                char buf[4096];
+                std::string req;
+                while (req.find("\r\n\r\n") == std::string::npos && req.size() < 8192) {
+                    const int n = ::recv(c, buf, sizeof buf, 0);
+                    if (n <= 0) break;
+                    req.append(buf, static_cast<std::size_t>(n));
+                }
+                {
+                    std::lock_guard<std::mutex> l(mu);
+                    last_request = req;
+                }
+                const std::string body = R"({"ok":123})";
+                const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                         std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                ::send(c, resp.data(), static_cast<int>(resp.size()), 0);
+                close_s(c);
+            }
+        });
+    }
+
+    ~TinyLoopbackServer() {
+        stop_flag = true;
+#if defined(_WIN32)
+        if (listen_fd != INVALID_SOCKET) closesocket(listen_fd);
+#else
+        if (listen_fd >= 0) {
+            ::shutdown(listen_fd, SHUT_RDWR);
+            ::close(listen_fd);
+        }
+#endif
+        if (worker.joinable()) worker.join();
+#if defined(_WIN32)
+        if (wsa) WSACleanup();
+#endif
+    }
+};
+
+struct TempFileGuard {
+    std::string path;
+    TempFileGuard(std::string p, const std::string& content) : path(std::move(p)) {
+        std::ofstream f(path, std::ios::binary);
+        f.write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+    ~TempFileGuard() { std::remove(path.c_str()); }
+};
+
+}  // namespace
+
+TEST("si link: rejects non-loopback 127.* hostnames and malformed IPv6 before lookup") {
+    std::string err;
+    for (const char* url : {
+             "http://127.attacker.invalid:80/v1/sonder/health",
+             "http://127.0.0.1.evil.invalid:11437/v1/sonder/health",
+             "http://127.1/v1/sonder/health",
+             "http://[::ffff:127.0.0.1]:11437/v1/sonder/health",
+         }) {
+        err.clear();
+        auto r = http_get_json(url, "synth-token", err);
+        CHECK(!r.has_value());
+        CHECK(err.find("loopback") != std::string::npos);
+    }
+
+    // Unclosed bracketed IPv6 and trailing junk after ']' must be rejected before connect.
+    err.clear();
+    CHECK(!http_get_json("http://[::1/v1/sonder/health", "synth-token", err).has_value());
+    CHECK(err.find("cannot connect") == std::string::npos);
+
+    err.clear();
+    CHECK(!http_get_json("http://[::1]junk/v1/sonder/health", "synth-token", err).has_value());
+    CHECK(err.find("cannot connect") == std::string::npos);
+}
+
+TEST("si link: rejects CRLF/whitespace smuggling in URL, hostport, and token before connecting") {
+    TinyLoopbackServer srv;
+    const std::string base = "http://127.0.0.1:" + std::to_string(srv.port);
+
+    // Positive control: valid loopback URL + valid token succeeds once.
+    std::string err;
+    int status = 0;
+    auto ok = http_get_json(base + "/v1/sonder/health", "synth-tok-1", err, &status);
+    REQUIRE(ok.has_value());
+    CHECK_EQ(status, 200);
+    CHECK_EQ(ok->get("ok")->as_int(), 123LL);
+    CHECK_EQ(srv.accepts.load(), 1);
+    {
+        std::lock_guard<std::mutex> l(srv.mu);
+        CHECK(srv.last_request.find("Authorization: Bearer synth-tok-1\r\n") != std::string::npos);
+    }
+
+    // CRLF/space smuggling in path must be rejected before connecting.
+    err.clear();
+    CHECK(!http_get_json(base + "/a HTTP/1.1\r\nHost: internal\r\n\r\nGET /admin", "synth-tok-1", err).has_value());
+    CHECK_EQ(srv.accepts.load(), 1);
+
+    // CRLF and whitespace in bearer token must be rejected before connecting.
+    err.clear();
+    CHECK(!http_get_json(base + "/v1/sonder/health", "synth\r\nX-Injected: 1", err).has_value());
+    CHECK_EQ(srv.accepts.load(), 1);
+    err.clear();
+    CHECK(!http_get_json(base + "/v1/sonder/health", "synth token", err).has_value());
+    CHECK_EQ(srv.accepts.load(), 1);
+
+    // CRLF after IPv6 bracket must be rejected before connecting.
+    err.clear();
+    CHECK(!http_get_json("http://[::1]\r\nX-Injected: 1/v1/sonder/health", "synth-tok-1", err).has_value());
+
+    // Invalid ports and userinfo must be rejected before connecting.
+    err.clear();
+    CHECK(!http_get_json("http://127.0.0.1:0/v1/sonder/health", "", err).has_value());
+    err.clear();
+    CHECK(!http_get_json("http://127.0.0.1:99999/v1/sonder/health", "", err).has_value());
+    err.clear();
+    CHECK(!http_get_json("http://127.0.0.1:abc/v1/sonder/health", "", err).has_value());
+    err.clear();
+    CHECK(!http_get_json("http://127.0.0.1@127.0.0.1:" + std::to_string(srv.port) + "/v1/sonder/health", "", err)
+               .has_value());
+    CHECK_EQ(srv.accepts.load(), 1);
+}
+
+TEST("si link: read_ready_file validates loopback URL and pid bounds") {
+    std::string err;
+    {
+        TempFileGuard f("xray_ready_ok.json", R"({"pid":1234,"url":"http://127.0.0.1:11437","instance_id":"si-1"})");
+        auto r = read_ready_file(f.path, err);
+        REQUIRE(r.has_value());
+        CHECK_EQ(r->pid, 1234u);
+        CHECK_EQ(r->url, std::string("http://127.0.0.1:11437"));
+        CHECK_EQ(r->instance_id, std::string("si-1"));
+    }
+    {
+        TempFileGuard f("xray_ready_v6.json", R"({"pid":1234,"url":"http://[::1]:11437/"})");
+        auto r = read_ready_file(f.path, err);
+        REQUIRE(r.has_value());
+        CHECK_EQ(r->url, std::string("http://[::1]:11437"));
+    }
+    {
+        TempFileGuard f("xray_ready_ssrf.json", R"({"pid":1234,"url":"http://127.attacker.invalid:80"})");
+        err.clear();
+        CHECK(!read_ready_file(f.path, err).has_value());
+    }
+    {
+        TempFileGuard f("xray_ready_crlf.json", "{\"pid\":1234,\"url\":\"http://127.0.0.1:11437/a\\r\\nX-Evil: 1\"}");
+        err.clear();
+        CHECK(!read_ready_file(f.path, err).has_value());
+    }
+    {
+        TempFileGuard f("xray_ready_path.json", R"({"pid":1234,"url":"http://127.0.0.1:11437/admin"})");
+        err.clear();
+        CHECK(!read_ready_file(f.path, err).has_value());
+    }
+    {
+        TempFileGuard f("xray_ready_negpid.json", R"({"pid":-5,"url":"http://127.0.0.1:11437"})");
+        err.clear();
+        CHECK(!read_ready_file(f.path, err).has_value());
+    }
+    {
+        TempFileGuard f("xray_ready_bigpid.json", R"({"pid":5000000000,"url":"http://127.0.0.1:11437"})");
+        err.clear();
+        CHECK(!read_ready_file(f.path, err).has_value());
+    }
 }
