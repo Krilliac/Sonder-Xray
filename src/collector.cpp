@@ -33,6 +33,25 @@ std::size_t layer_bucket(int layer_count) {
     return (static_cast<std::size_t>(layer_count) + kMaxLayersPerEvent - 1) / kMaxLayersPerEvent;
 }
 
+std::string sanitize_unreadable_reason(std::string reason, const std::string& full_path) {
+    if (full_path.empty()) return reason;
+    const std::string base = path_basename(full_path);
+    std::size_t pos = 0;
+    while ((pos = reason.find(full_path, pos)) != std::string::npos) {
+        reason.replace(pos, full_path.size(), base);
+        pos += base.size();
+    }
+    const auto slash = full_path.find_last_of("/\\");
+    if (slash != std::string::npos && slash > 0) {
+        const std::string dir = full_path.substr(0, slash + 1);
+        pos = 0;
+        while ((pos = reason.find(dir, pos)) != std::string::npos) {
+            reason.erase(pos, dir.size());
+        }
+    }
+    return reason;
+}
+
 }  // namespace
 
 std::string path_basename(const std::string& p) {
@@ -166,11 +185,12 @@ void Collector::attach_new_models(const std::vector<MappedFile>& views) {
         auto g = read_gguf(v.path, err);
         if (!g) {
             if (!rejected_.count(v.path)) {
-                rejected_[v.path] = err.message;
+                const std::string safe_reason = sanitize_unreadable_reason(err.message, v.path);
+                rejected_[v.path] = safe_reason;
                 if (hub_) {
                     Json a = Json::object();
                     a.set("model_file", path_basename(v.path));
-                    a.set("reason", err.message);
+                    a.set("reason", safe_reason);
                     hub_->emit("xray.model.unreadable", std::move(a));
                 }
             }

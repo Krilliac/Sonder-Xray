@@ -331,13 +331,13 @@ std::optional<GgufModel> parse_gguf(const unsigned char* data, std::size_t size,
 std::optional<GgufModel> read_gguf(const std::string& path, GgufError& err) {
     std::ifstream f(path, std::ios::binary);
     if (!f) {
-        err.message = "cannot open " + path;
+        err.message = "cannot open file";
         return std::nullopt;
     }
     f.seekg(0, std::ios::end);
     const auto end = f.tellg();
     if (end < 0) {
-        err.message = "cannot size " + path;
+        err.message = "cannot size file";
         return std::nullopt;
     }
     f.seekg(0);

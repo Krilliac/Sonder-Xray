@@ -2384,3 +2384,28 @@ TEST("collector: M10-05 bounds PageMap query span to tensor end and rejects over
         CHECK(!ok);
     }
 }
+
+TEST("collector: M10-09 omits full host path from xray.model.unreadable reason") {
+    const std::string nested_path = "xray_m1009_private_folder/sub_secret/missing_model.gguf";
+    GgufError gerr;
+    CHECK(!read_gguf(nested_path, gerr).has_value());
+    CHECK(gerr.message.find("xray_m1009_private_folder") == std::string::npos);
+    CHECK(gerr.message.find("sub_secret") == std::string::npos);
+
+    auto fake = std::make_unique<FakeProbe>();
+    fake->views.push_back({nested_path, kViewBase, 2 * kMiB, 0});
+    TelemetryHub hub(make_identity("test"), 64);
+    Cursor cur = hub.subscribe("", false);
+    CollectorOptions opts;
+    opts.min_model_bytes = 0;
+    Collector c(std::move(fake), &hub, opts);
+    REQUIRE(c.tick());
+    const auto evs = drain_events(hub, cur);
+    const Json* un = find(evs, "xray.model.unreadable");
+    REQUIRE(un != nullptr);
+    CHECK_EQ(un->get("attributes")->get("model_file")->str(), std::string("missing_model.gguf"));
+    const std::string reason = un->get("attributes")->get("reason")->str();
+    CHECK(reason.find("xray_m1009_private_folder") == std::string::npos);
+    CHECK(reason.find("sub_secret") == std::string::npos);
+    CHECK(reason.find(nested_path) == std::string::npos);
+}
