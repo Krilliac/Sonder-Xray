@@ -182,7 +182,7 @@ void Collector::attach_new_models(const std::vector<MappedFile>& views) {
             models_.erase(known);
         }
         GgufError err;
-        auto g = read_gguf(v.path, err);
+        auto g = probe_->read_mapped_gguf(v.path, err);
         if (!g) {
             if (!rejected_.count(v.path)) {
                 const std::string safe_reason = sanitize_unreadable_reason(err.message, v.path);

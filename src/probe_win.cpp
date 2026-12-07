@@ -37,6 +37,35 @@ std::string lower(std::string s) {
     return s;
 }
 
+bool get_token_user_sid(HANDLE tok, std::vector<unsigned char>& buf, PSID& sid) {
+    DWORD needed = 0;
+    GetTokenInformation(tok, TokenUser, nullptr, 0, &needed);
+    if (needed == 0) return false;
+    buf.resize(needed);
+    if (!GetTokenInformation(tok, TokenUser, buf.data(), needed, &needed)) return false;
+    sid = reinterpret_cast<TOKEN_USER*>(buf.data())->User.Sid;
+    return sid != nullptr;
+}
+
+bool current_user_sid(std::vector<unsigned char>& buf, PSID& sid) {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    const bool ok = get_token_user_sid(tok, buf, sid);
+    CloseHandle(tok);
+    return ok;
+}
+
+bool current_process_elevated() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    TOKEN_ELEVATION el{};
+    DWORD len = 0;
+    const bool elevated =
+        GetTokenInformation(tok, TokenElevation, &el, sizeof el, &len) && el.TokenIsElevated != 0;
+    CloseHandle(tok);
+    return elevated;
+}
+
 // \Device\HarddiskVolume3\x -> C:\x
 std::wstring device_to_dos(const std::wstring& dev) {
     wchar_t drives[512];
@@ -278,6 +307,32 @@ public:
         return true;
     }
 
+    std::optional<GgufModel> read_mapped_gguf(const std::string& path, GgufError& err) override {
+        if (!current_process_elevated()) return ::xray::read_gguf_mapped(path, err);
+        HANDLE ptok = nullptr;
+        if (!OpenProcessToken(h_, TOKEN_DUPLICATE | TOKEN_QUERY, &ptok)) {
+            err.message = "cannot open target process token to read mapped file";
+            return std::nullopt;
+        }
+        HANDLE imp = nullptr;
+        const BOOL dup_ok = DuplicateToken(ptok, SecurityImpersonation, &imp);
+        CloseHandle(ptok);
+        if (!dup_ok || !imp) {
+            err.message = "cannot duplicate target process token to read mapped file";
+            return std::nullopt;
+        }
+        const BOOL imp_ok = ImpersonateLoggedOnUser(imp);
+        CloseHandle(imp);
+        if (!imp_ok) {
+            err.message = "cannot impersonate target process to read mapped file";
+            return std::nullopt;
+        }
+        struct RevertGuard {
+            ~RevertGuard() { RevertToSelf(); }
+        } revert;
+        return ::xray::read_gguf_mapped(path, err);
+    }
+
     bool counters(ProcessCounters& c) override {
         PROCESS_MEMORY_COUNTERS_EX m{};
         m.cb = sizeof m;
@@ -314,12 +369,29 @@ std::vector<std::uint32_t> find_processes(const std::string& name) {
     std::vector<std::uint32_t> out;
     std::string want = lower(name);
     if (want.size() < 4 || want.substr(want.size() - 4) != ".exe") want += ".exe";
+    std::vector<unsigned char> self_buf;
+    PSID self_sid = nullptr;
+    const bool have_self = current_user_sid(self_buf, self_sid);
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return out;
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof pe;
-    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe))
-        if (lower(narrow(pe.szExeFile)) == want) out.push_back(pe.th32ProcessID);
+    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+        if (lower(narrow(pe.szExeFile)) != want) continue;
+        if (!have_self) continue;
+        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+        if (!hp) continue;
+        HANDLE ptok = nullptr;
+        bool same_owner = false;
+        if (OpenProcessToken(hp, TOKEN_QUERY, &ptok)) {
+            std::vector<unsigned char> tbuf;
+            PSID tsid = nullptr;
+            same_owner = get_token_user_sid(ptok, tbuf, tsid) && EqualSid(tsid, self_sid);
+            CloseHandle(ptok);
+        }
+        CloseHandle(hp);
+        if (same_owner) out.push_back(pe.th32ProcessID);
+    }
     CloseHandle(snap);
     std::sort(out.begin(), out.end());
     return out;

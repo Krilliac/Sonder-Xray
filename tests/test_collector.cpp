@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -2408,4 +2409,85 @@ TEST("collector: M10-09 omits full host path from xray.model.unreadable reason")
     CHECK(reason.find("xray_m1009_private_folder") == std::string::npos);
     CHECK(reason.find("sub_secret") == std::string::npos);
     CHECK(reason.find(nested_path) == std::string::npos);
+}
+
+TEST("collector: M10-07 rejects reparse/junction and non-disk mapped gguf files and filters find_processes by owner") {
+    const std::string real_dir = "xray_m1007_real";
+    const std::string link_dir = "xray_m1007_link";
+    const std::string real_file = real_dir + "/secret.gguf";
+    const std::string link_file = link_dir + "/secret.gguf";
+
+    struct Cleanup {
+        std::string rf, rd, ld;
+        ~Cleanup() {
+            std::remove(rf.c_str());
+#if defined(_WIN32)
+            RemoveDirectoryA(ld.c_str());
+            RemoveDirectoryA(rd.c_str());
+#else
+            unlink(ld.c_str());
+            rmdir(rd.c_str());
+#endif
+        }
+    } cleanup{real_file, real_dir, link_dir};
+
+    std::error_code ec;
+    std::filesystem::create_directory(real_dir, ec);
+    const auto data = testgguf::build(page_tensors(1), 4096);
+    REQUIRE(testgguf::write(real_file, data));
+
+    bool made_link = false;
+#if defined(_WIN32)
+    RemoveDirectoryA(link_dir.c_str());
+    const std::string cmd = "cmd /c mklink /J " + link_dir + " " + real_dir + " >nul 2>&1";
+    made_link = (std::system(cmd.c_str()) == 0);
+#else
+    unlink(link_dir.c_str());
+    made_link = (symlink(real_dir.c_str(), link_dir.c_str()) == 0);
+#endif
+    REQUIRE(made_link);
+
+    // Collector must reject a mapped .gguf path traversing a junction/symlink.
+    {
+        auto fake = std::make_unique<FakeProbe>();
+        fake->views.push_back({link_file, kViewBase, data.size(), 0});
+        TelemetryHub hub(make_identity("test"), 64);
+        Cursor cur = hub.subscribe("", false);
+        CollectorOptions opts;
+        opts.min_model_bytes = 0;
+        Collector c(std::move(fake), &hub, opts);
+        REQUIRE(c.tick());
+        CHECK(c.models().empty());
+        const auto evs = drain_events(hub, cur);
+        CHECK(find(evs, "xray.model.unreadable") != nullptr);
+    }
+
+    // Positive control: the real non-junction path still attaches normally.
+    {
+        auto fake = std::make_unique<FakeProbe>();
+        fake->views.push_back({real_file, kViewBase, data.size(), 0});
+        fake->flags.assign(4, 0);
+        TelemetryHub hub(make_identity("test"), 64);
+        CollectorOptions opts;
+        opts.min_model_bytes = 0;
+        Collector c(std::move(fake), &hub, opts);
+        REQUIRE(c.tick());
+        CHECK_EQ(c.models().size(), static_cast<std::size_t>(1));
+    }
+
+#if defined(_WIN32)
+    // Non-disk device path must be rejected cleanly.
+    {
+        GgufError err;
+        CHECK(!read_gguf("\\\\.\\NUL", err).has_value());
+        CHECK(err.message.find("regular disk file") != std::string::npos);
+    }
+    // find_processes must match own process and exclude other-user/SYSTEM processes (services.exe).
+    {
+        const auto mine = find_processes("xray_tests");
+        CHECK(std::find(mine.begin(), mine.end(), self_pid()) != mine.end());
+        const auto sys = find_processes("services");
+        CHECK(sys.empty());
+    }
+#endif
 }

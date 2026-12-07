@@ -6,8 +6,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
+
+#include "gguf.hpp"
 
 namespace xray {
 
@@ -80,6 +83,11 @@ public:
     virtual std::vector<MappedFile> mapped_files() = 0;
     // Fills pm for [base, base + bytes). Returns false with err on failure.
     virtual bool query_pages(std::uint64_t base, std::uint64_t bytes, PageMap& pm, std::string& err) = 0;
+    // Opens and parses a mapped GGUF header safely (rejecting reparse points/non-disk files,
+    // and impersonating the target token on Windows when running elevated).
+    virtual std::optional<GgufModel> read_mapped_gguf(const std::string& path, GgufError& err) {
+        return ::xray::read_gguf_mapped(path, err);
+    }
     virtual bool counters(ProcessCounters& c) = 0;
     virtual GpuSample gpu() = 0;
 };

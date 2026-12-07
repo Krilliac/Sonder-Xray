@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -185,6 +186,10 @@ std::vector<std::uint32_t> find_processes(const std::string& name) {
         char* end = nullptr;
         const unsigned long pid = std::strtoul(e->d_name, &end, 10);
         if (!end || *end != '\0' || pid == 0) continue;
+        struct stat st {};
+        const std::string pdir = "/proc/" + std::string(e->d_name);
+        if (::stat(pdir.c_str(), &st) != 0) continue;
+        if (st.st_uid != getuid() && st.st_uid != geteuid()) continue;
         if (lower(read_comm(static_cast<std::uint32_t>(pid))) == want.substr(0, 15)) out.push_back(static_cast<std::uint32_t>(pid));
     }
     closedir(d);

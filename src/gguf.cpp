@@ -3,9 +3,25 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
+#include <filesystem>
 #include <limits>
 #include <string>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include "winutil.hpp"
+#else
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace xray {
 namespace {
@@ -53,31 +69,6 @@ private:
     const unsigned char* d_;
     std::size_t n_;
     std::size_t p_ = 0;
-};
-
-class FileSource final : public Source {
-public:
-    FileSource(std::ifstream& f, std::uint64_t size) : f_(f), size_(size) {}
-    bool read(void* out, std::size_t n) override {
-        if (n > size_ - p_) return false;
-        f_.read(static_cast<char*>(out), static_cast<std::streamsize>(n));
-        if (!f_) return false;
-        p_ += n;
-        return true;
-    }
-    bool skip(std::uint64_t n) override {
-        if (n > size_ - p_) return false;
-        p_ += n;
-        f_.seekg(static_cast<std::streamoff>(p_));
-        return static_cast<bool>(f_);
-    }
-    std::uint64_t pos() const override { return p_; }
-    std::uint64_t remaining() const override { return size_ - p_; }
-
-private:
-    std::ifstream& f_;
-    std::uint64_t size_;
-    std::uint64_t p_ = 0;
 };
 
 template <typename T>
@@ -328,25 +319,197 @@ std::optional<GgufModel> parse_gguf(const unsigned char* data, std::size_t size,
     return m;
 }
 
-std::optional<GgufModel> read_gguf(const std::string& path, GgufError& err) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
+#if defined(_WIN32)
+class WinHandleSource final : public Source {
+public:
+    WinHandleSource(HANDLE h, std::uint64_t size) : h_(h), size_(size) {}
+    bool read(void* out, std::size_t n) override {
+        if (n > size_ - p_) return false;
+        auto* dst = static_cast<unsigned char*>(out);
+        std::size_t rem = n;
+        while (rem > 0) {
+            const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(rem, 1u << 20));
+            DWORD got = 0;
+            if (!ReadFile(h_, dst, chunk, &got, nullptr) || got == 0) return false;
+            dst += got;
+            rem -= got;
+            p_ += got;
+        }
+        return true;
+    }
+    bool skip(std::uint64_t n) override {
+        if (n > size_ - p_) return false;
+        p_ += n;
+        LARGE_INTEGER li{};
+        li.QuadPart = static_cast<LONGLONG>(p_);
+        return SetFilePointerEx(h_, li, nullptr, FILE_BEGIN) != 0;
+    }
+    std::uint64_t pos() const override { return p_; }
+    std::uint64_t remaining() const override { return size_ - p_; }
+
+private:
+    HANDLE h_;
+    std::uint64_t size_;
+    std::uint64_t p_ = 0;
+};
+
+std::wstring normalize_dos_path(std::wstring p) {
+    if (p.rfind(L"\\\\?\\UNC\\", 0) == 0) p = L"\\\\" + p.substr(8);
+    else if (p.rfind(L"\\\\?\\", 0) == 0) p.erase(0, 4);
+    for (auto& ch : p)
+        if (ch == L'/') ch = L'\\';
+    return p;
+}
+
+bool get_full_path_w(const std::wstring& in, std::wstring& out) {
+    DWORD need = GetFullPathNameW(in.c_str(), 0, nullptr, nullptr);
+    if (need == 0) return false;
+    out.resize(need);
+    DWORD got = GetFullPathNameW(in.c_str(), need, out.data(), nullptr);
+    if (got == 0 || got >= need) return false;
+    out.resize(got);
+    return true;
+}
+
+bool get_final_path_w(HANDLE h, std::wstring& out) {
+    constexpr DWORD kFlags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    DWORD need = GetFinalPathNameByHandleW(h, nullptr, 0, kFlags);
+    if (need == 0) return false;
+    out.resize(need);
+    DWORD got = GetFinalPathNameByHandleW(h, out.data(), need, kFlags);
+    if (got == 0 || got >= need) return false;
+    out.resize(got);
+    return true;
+}
+#else
+class FdSource final : public Source {
+public:
+    FdSource(int fd, std::uint64_t size) : fd_(fd), size_(size) {}
+    bool read(void* out, std::size_t n) override {
+        if (n > size_ - p_) return false;
+        auto* dst = static_cast<unsigned char*>(out);
+        std::size_t rem = n;
+        while (rem > 0) {
+            const ssize_t got = ::read(fd_, dst, rem);
+            if (got <= 0) return false;
+            dst += static_cast<std::size_t>(got);
+            rem -= static_cast<std::size_t>(got);
+            p_ += static_cast<std::uint64_t>(got);
+        }
+        return true;
+    }
+    bool skip(std::uint64_t n) override {
+        if (n > size_ - p_) return false;
+        p_ += n;
+        return ::lseek(fd_, static_cast<off_t>(p_), SEEK_SET) == static_cast<off_t>(p_);
+    }
+    std::uint64_t pos() const override { return p_; }
+    std::uint64_t remaining() const override { return size_ - p_; }
+
+private:
+    int fd_;
+    std::uint64_t size_;
+    std::uint64_t p_ = 0;
+};
+#endif
+
+std::optional<GgufModel> read_gguf_impl(const std::string& path, bool reject_reparse, GgufError& err) {
+#if defined(_WIN32)
+    const std::wstring wpath = widen(path);
+    if (wpath.empty()) {
         err.message = "cannot open file";
         return std::nullopt;
     }
-    f.seekg(0, std::ios::end);
-    const auto end = f.tellg();
-    if (end < 0) {
+    const DWORD flags = FILE_ATTRIBUTE_NORMAL | (reject_reparse ? FILE_FLAG_OPEN_REPARSE_POINT : 0);
+    const HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 flags, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        err.message = "cannot open file";
+        return std::nullopt;
+    }
+    struct HandleGuard {
+        HANDLE h;
+        ~HandleGuard() { CloseHandle(h); }
+    } guard{h};
+    if (GetFileType(h) != FILE_TYPE_DISK) {
+        err.message = "not a regular disk file";
+        return std::nullopt;
+    }
+    BY_HANDLE_FILE_INFORMATION bhfi{};
+    if (!GetFileInformationByHandle(h, &bhfi)) {
+        err.message = "cannot stat file";
+        return std::nullopt;
+    }
+    if ((bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        err.message = "not a regular disk file";
+        return std::nullopt;
+    }
+    if (reject_reparse) {
+        if ((bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            err.message = "refusing to open reparse point";
+            return std::nullopt;
+        }
+        std::wstring full_p, final_p;
+        if (!get_full_path_w(wpath, full_p) || !get_final_path_w(h, final_p) ||
+            _wcsicmp(normalize_dos_path(full_p).c_str(), normalize_dos_path(final_p).c_str()) != 0) {
+            err.message = "refusing to follow symlink or junction";
+            return std::nullopt;
+        }
+    }
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0) {
         err.message = "cannot size file";
         return std::nullopt;
     }
-    f.seekg(0);
-    const std::uint64_t size = static_cast<std::uint64_t>(end);
-    FileSource s(f, size);
+    const std::uint64_t size = static_cast<std::uint64_t>(sz.QuadPart);
+    WinHandleSource s(h, size);
     GgufModel m;
     m.path = path;
     if (!parse(s, size, m, err)) return std::nullopt;
     return m;
+#else
+    const int flags = O_RDONLY | O_CLOEXEC | (reject_reparse ? O_NOFOLLOW : 0);
+    const int fd = ::open(path.c_str(), flags);
+    if (fd < 0) {
+        err.message = "cannot open file";
+        return std::nullopt;
+    }
+    struct FdGuard {
+        int fd;
+        ~FdGuard() { ::close(fd); }
+    } guard{fd};
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        err.message = "not a regular disk file";
+        return std::nullopt;
+    }
+    if (reject_reparse) {
+        std::error_code ec;
+        const std::string want = std::filesystem::absolute(path, ec).lexically_normal().string();
+        char* resolved = ::realpath(path.c_str(), nullptr);
+        const bool match = !ec && resolved != nullptr && want == resolved;
+        std::free(resolved);
+        if (!match) {
+            err.message = "refusing to follow symlink or junction";
+            return std::nullopt;
+        }
+    }
+    const std::uint64_t size = static_cast<std::uint64_t>(st.st_size);
+    FdSource s(fd, size);
+    GgufModel m;
+    m.path = path;
+    if (!parse(s, size, m, err)) return std::nullopt;
+    return m;
+#endif
+}
+
+std::optional<GgufModel> read_gguf(const std::string& path, GgufError& err) {
+    return read_gguf_impl(path, /*reject_reparse=*/false, err);
+}
+
+std::optional<GgufModel> read_gguf_mapped(const std::string& path, GgufError& err) {
+    return read_gguf_impl(path, /*reject_reparse=*/true, err);
 }
 
 }  // namespace xray
