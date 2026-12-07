@@ -78,6 +78,8 @@ struct CollectorOptions {
     // Keyframe period for xray.model.tensors; 0 = no timed re-send (the first send and the
     // hub-ring rule still apply).
     double table_interval_s = 60.0;
+    // Upper bound on bytes queried per mapped model view (0 = rely only on probe cap).
+    std::uint64_t max_measure_bytes = 64ull << 30;
     // Monotonic nanosecond clock for the keyframe interval; empty means mono_ns(). Tests inject one.
     std::function<std::uint64_t()> clock_ns;
 };

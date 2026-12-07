@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <limits>
 
 namespace xray {
 
@@ -30,6 +31,25 @@ void set_model_key(Json& a, const ModelState& m) {
 std::size_t layer_bucket(int layer_count) {
     if (layer_count <= static_cast<int>(kMaxLayersPerEvent)) return 1;
     return (static_cast<std::size_t>(layer_count) + kMaxLayersPerEvent - 1) / kMaxLayersPerEvent;
+}
+
+std::string sanitize_unreadable_reason(std::string reason, const std::string& full_path) {
+    if (full_path.empty()) return reason;
+    const std::string base = path_basename(full_path);
+    std::size_t pos = 0;
+    while ((pos = reason.find(full_path, pos)) != std::string::npos) {
+        reason.replace(pos, full_path.size(), base);
+        pos += base.size();
+    }
+    const auto slash = full_path.find_last_of("/\\");
+    if (slash != std::string::npos && slash > 0) {
+        const std::string dir = full_path.substr(0, slash + 1);
+        pos = 0;
+        while ((pos = reason.find(dir, pos)) != std::string::npos) {
+            reason.erase(pos, dir.size());
+        }
+    }
+    return reason;
 }
 
 }  // namespace
@@ -162,14 +182,15 @@ void Collector::attach_new_models(const std::vector<MappedFile>& views) {
             models_.erase(known);
         }
         GgufError err;
-        auto g = read_gguf(v.path, err);
+        auto g = probe_->read_mapped_gguf(v.path, err);
         if (!g) {
             if (!rejected_.count(v.path)) {
-                rejected_[v.path] = err.message;
+                const std::string safe_reason = sanitize_unreadable_reason(err.message, v.path);
+                rejected_[v.path] = safe_reason;
                 if (hub_) {
                     Json a = Json::object();
                     a.set("model_file", path_basename(v.path));
-                    a.set("reason", err.message);
+                    a.set("reason", safe_reason);
                     hub_->emit("xray.model.unreadable", std::move(a));
                 }
             }
@@ -201,11 +222,21 @@ void Collector::attach_new_models(const std::vector<MappedFile>& views) {
 }
 
 void Collector::measure(ModelState& m) {
-    const std::uint64_t file_end = m.gguf.file_bytes > m.view.file_offset ? m.gguf.file_bytes - m.view.file_offset : 0;
+    std::uint64_t logical_end = m.gguf.file_bytes;
+    if (!m.gguf.tensors.empty()) {
+        std::uint64_t tensor_end = 0;
+        for (const auto& t : m.gguf.tensors) {
+            if (t.file_offset <= m.gguf.file_bytes && t.bytes <= m.gguf.file_bytes - t.file_offset)
+                tensor_end = std::max(tensor_end, t.file_offset + t.bytes);
+        }
+        logical_end = std::min(m.gguf.file_bytes, tensor_end);
+    }
+    const std::uint64_t file_end = logical_end > m.view.file_offset ? logical_end - m.view.file_offset : 0;
     const std::uint64_t span = std::min(m.view.bytes, file_end);
+    if (span == 0 || (opts_.max_measure_bytes > 0 && span > opts_.max_measure_bytes)) return;
     PageMap pm;
     std::string err;
-    if (span == 0 || !probe_->query_pages(m.view.base, span, pm, err)) return;
+    if (!probe_->query_pages(m.view.base, span, pm, err) || pm.flags.empty()) return;
     const std::uint64_t ps = pm.page_size;
     m.measured = true;
     m.numa_pages.clear();
@@ -227,8 +258,13 @@ void Collector::measure(ModelState& m) {
         if (t.bytes == 0 || t.file_offset < m.view.file_offset) continue;
         const std::uint64_t addr = m.view.base + (t.file_offset - m.view.file_offset);
         if (addr < pm.base) continue;
-        const std::uint64_t first = (addr - pm.base) / ps;
-        const std::uint64_t last = std::min<std::uint64_t>((addr + t.bytes - 1 - pm.base) / ps, pm.flags.size() - 1);
+        const std::uint64_t rel_off = addr - pm.base;
+        const std::uint64_t first = rel_off / ps;
+        if (first >= pm.flags.size()) continue;
+        const std::uint64_t max_off = std::numeric_limits<std::uint64_t>::max() - rel_off;
+        const std::uint64_t last =
+            (t.bytes - 1 > max_off) ? pm.flags.size() - 1
+                                    : std::min<std::uint64_t>((rel_off + (t.bytes - 1)) / ps, pm.flags.size() - 1);
         for (std::uint64_t p = first; p <= last && p < pm.flags.size(); ++p) {
             const auto f = pm.flags[static_cast<std::size_t>(p)];
             ++st.pages;
@@ -264,7 +300,7 @@ void Collector::charge_faults(const std::vector<HardFault>& faults) {
                                    [](std::uint64_t o, const GgufTensor& t) { return o < t.file_offset; });
         if (ti == ts.begin()) continue;
         --ti;
-        if (off >= ti->file_offset + ti->bytes) continue;
+        if (off - ti->file_offset >= ti->bytes) continue;
         auto& st = m.tensors[static_cast<std::size_t>(ti - ts.begin())];
         ++st.faults;
         st.fault_bytes += f.bytes;
@@ -587,7 +623,16 @@ bool Collector::tick() {
     // model first seen in this tick gets nothing from before it was seen. charge_faults also
     // resets every model's per-tick counts, so a newly attached model's xray.faults.sample
     // shows 0 for this tick.
-    if (tracer_) charge_faults(tracer_->drain());
+    if (tracer_) {
+        charge_faults(tracer_->drain());
+        if (!tracer_->alive()) {
+            const std::string r = tracer_->failure_reason();
+            fault_status_ = "unavailable: " + (r.empty() ? std::string("tracer stopped") : r);
+            tracer_.reset();
+            tracing_announced_ = true;
+            if (hub_) hub_->emit("xray.fault_tracing", fault_tracing_attributes());
+        }
+    }
     attach_new_models(probe_->mapped_files());
     for (auto& [base, m] : models_) measure(m);
     ProcessCounters c;

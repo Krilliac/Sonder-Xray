@@ -181,7 +181,10 @@ Cursor TelemetryHub::subscribe(const std::string& last_event_id, bool since_now)
     if (since_now || last_event_id.empty()) return c;
     std::size_t start = 0;
     bool seen[2] = {false, false};
-    while (start <= last_event_id.size()) {
+    constexpr std::size_t kMaxCursorMembers = 64;
+    std::size_t members = 0;
+    while (start <= last_event_id.size() && members < kMaxCursorMembers) {
+        ++members;
         auto comma = last_event_id.find(',', start);
         if (comma == std::string::npos) comma = last_event_id.size();
         std::string inst;

@@ -40,6 +40,10 @@ struct GgufError {
 // Reads only the header. Returns std::nullopt and fills err on failure.
 std::optional<GgufModel> read_gguf(const std::string& path, GgufError& err);
 
+// Reads a mapped GGUF header safely: requires a regular disk file and rejects symlinks /
+// NTFS reparse points and directory junctions along the path.
+std::optional<GgufModel> read_gguf_mapped(const std::string& path, GgufError& err);
+
 // Parses a header from a memory buffer (tests). file_bytes is the full file size.
 std::optional<GgufModel> parse_gguf(const unsigned char* data, std::size_t size, std::uint64_t file_bytes,
                                     GgufError& err);

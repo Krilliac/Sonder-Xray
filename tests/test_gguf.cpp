@@ -3,6 +3,7 @@
 #include "check.hpp"
 #include "gguf.hpp"
 #include "gguf_writer.hpp"
+#include "json.hpp"
 
 using namespace xray;
 
@@ -218,4 +219,53 @@ TEST("gguf: truncated header with kMaxTensors does not pre-allocate huge tensor 
         max_alloc_padded = tr.max_single();
     }
     CHECK(max_alloc_padded < (1u << 20));  // well under 1 MiB (vs ~140+ MiB without cap)
+}
+
+TEST("gguf: M10-03 rejects tensor byte-size and EOF addition overflows and preserves uint64 JSON") {
+    auto build_single = [](std::uint64_t dim0, std::uint32_t ggml_type) {
+        std::vector<unsigned char> data;
+        testgguf::put(data, "GGUF", 4);
+        testgguf::put<std::uint32_t>(data, 3);
+        testgguf::put<std::uint64_t>(data, 1);  // n_tensors
+        testgguf::put<std::uint64_t>(data, 0);  // n_kv
+        testgguf::put_str(data, "blk.0.attn_q.weight");
+        testgguf::put<std::uint32_t>(data, 1);     // nd
+        testgguf::put<std::uint64_t>(data, dim0);  // dim[0]
+        testgguf::put<std::uint32_t>(data, ggml_type);
+        testgguf::put<std::uint64_t>(data, 0);     // rel offset
+        while (data.size() % 32) data.push_back(0);
+        data.resize(data.size() + 4096, 0x5A);
+        return data;
+    };
+
+    // Case (a): F32 (block=1, tb=4), dim = 0x3FFFFFFFFFFFFFFF -> bytes = 2^64 - 4;
+    // data_offset (64) + bytes wraps mod 2^64 to 60 <= file_bytes.
+    {
+        const auto data = build_single(0x3FFFFFFFFFFFFFFFull, 0);
+        GgufError err;
+        CHECK(!parse_gguf(data.data(), data.size(), data.size(), err).has_value());
+    }
+
+    // Case (b): F32 (block=1, tb=4), dim = 0x4000000000000001 -> (n / 1) * 4 wraps mod 2^64 to 4.
+    {
+        const auto data = build_single(0x4000000000000001ull, 0);
+        GgufError err;
+        CHECK(!parse_gguf(data.data(), data.size(), data.size(), err).has_value());
+    }
+
+    // Case (c): F64 (block=1, tb=8), dim = 0x2000000000000001 -> (n / 1) * 8 wraps mod 2^64 to 8.
+    {
+        const auto data = build_single(0x2000000000000001ull, 28);
+        GgufError err;
+        CHECK(!parse_gguf(data.data(), data.size(), data.size(), err).has_value());
+    }
+
+    // Case (d): Json(unsigned long long) above INT64_MAX must serialize unsigned, never negative.
+    {
+        const Json j(0xFFFFFFFFFFFFFFFCull);
+        CHECK_EQ(j.dump(), std::string("18446744073709551612"));
+        auto parsed = Json::parse(j.dump());
+        REQUIRE(parsed.has_value());
+        CHECK_EQ(parsed->dump(), std::string("18446744073709551612"));
+    }
 }

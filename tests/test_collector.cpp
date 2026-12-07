@@ -1,14 +1,18 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <map>
+#include <new>
 #include <optional>
 #include <set>
 
 #include "check.hpp"
 #include "collector.hpp"
+#include "console.hpp"
 #include "gguf_writer.hpp"
 
 #if defined(_WIN32)
@@ -16,6 +20,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <winioctl.h>
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -97,6 +102,8 @@ public:
     bool live = true;
     std::uint64_t faults = 0;
     bool fail_query = false;  // make query_pages fail
+    std::uint64_t last_query_bytes = 0;
+    std::uint64_t fail_query_above = 0;
     FakeProbe() {
         pi.pid = 4242;
         pi.name = "fake.exe";
@@ -106,7 +113,8 @@ public:
     bool alive() override { return live; }
     std::vector<MappedFile> mapped_files() override { return views; }
     bool query_pages(std::uint64_t base, std::uint64_t bytes, PageMap& pm, std::string& err) override {
-        if (fail_query) {
+        last_query_bytes = bytes;
+        if (fail_query || (fail_query_above && bytes > fail_query_above)) {
             err = "scripted page query failure";
             return false;
         }
@@ -162,6 +170,10 @@ public:
     }
     std::uint64_t dropped() const override { return 0; }
     std::uint64_t now_ns() const override { return clock; }
+    bool live = true;
+    std::string reason;
+    bool alive() const override { return live; }
+    std::string failure_reason() const override { return reason; }
 };
 
 std::vector<Json> drain_events(TelemetryHub& hub, Cursor& c) {
@@ -2301,4 +2313,355 @@ TEST("collector: late delivery across re-maps never lets a fresh replay disagree
     CHECK(remaps >= 10);
     CHECK(late_counted >= 5);  // late faults of a live mapping were counted
     CHECK(stale_dropped >= 3);  // and faults from before a mapping was seen were dropped
+}
+
+TEST("collector: M10-05 bounds PageMap query span to tensor end and rejects oversized query_pages") {
+    // Part 1: A sparse .gguf file with small tensors and a 1 GiB logical tail must only query up to tensor end.
+    const std::string path = "xray_m1005_sparse.gguf";
+    const auto data = testgguf::build(page_tensors(2), 4096);
+    REQUIRE(testgguf::write(path, data));
+    const std::uint64_t sparse_size = 1ull << 30;  // 1 GiB logical size, ~12 KiB on disk
+#if defined(_WIN32)
+    {
+        HANDLE h = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        DWORD br = 0;
+        DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &br, nullptr);
+        LARGE_INTEGER li{};
+        li.QuadPart = static_cast<LONGLONG>(sparse_size);
+        REQUIRE(SetFilePointerEx(h, li, nullptr, FILE_BEGIN) != 0);
+        REQUIRE(SetEndOfFile(h) != 0);
+        CloseHandle(h);
+    }
+#else
+    REQUIRE(truncate(path.c_str(), static_cast<off_t>(sparse_size)) == 0);
+#endif
+    {
+        auto fake = std::make_unique<FakeProbe>();
+        FakeProbe* fp = fake.get();
+        fp->fail_query_above = 1ull << 20;  // refuse huge unguarded queries without OOMing the test
+        fp->views.push_back({path, kViewBase, sparse_size, 0});
+        fp->flags.assign(16, kResident);
+        TelemetryHub hub(make_identity("test"), 64);
+        CollectorOptions opts;
+        opts.min_model_bytes = 0;
+        Collector c(std::move(fake), &hub, opts);
+        REQUIRE(c.tick());
+        CHECK(fp->last_query_bytes > 0);
+        CHECK(fp->last_query_bytes <= data.size());
+        const auto ms = c.models();
+        REQUIRE(ms.size() == 1);
+        CHECK(ms[0].measured);
+    }
+    std::remove(path.c_str());
+
+    // Part 2: Direct Probe::query_pages must reject huge spans and overflow without large allocations or std::bad_alloc.
+    std::string err;
+    auto probe = open_probe(self_pid(), err);
+    REQUIRE(probe != nullptr);
+    {
+        PageMap pm;
+        bool ok = true;
+        bool threw = false;
+        std::size_t max_alloc = 0;
+        {
+            check::AllocTracker tr;
+            try {
+                ok = probe->query_pages(0x10000, 128ull << 30, pm, err);  // 128 GiB exceeds cap
+            } catch (const std::bad_alloc&) {
+                threw = true;
+            }
+            max_alloc = tr.max_single();
+        }
+        CHECK(!threw);
+        CHECK(!ok);
+        CHECK(max_alloc < 4096u);
+    }
+    {
+        PageMap pm;
+        bool ok = true;
+        bool threw = false;
+        try {
+            ok = probe->query_pages(std::numeric_limits<std::uint64_t>::max() - 1024, 4096, pm, err);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        CHECK(!threw);
+        CHECK(!ok);
+    }
+}
+
+TEST("collector: M10-07 rejects reparse/junction and non-disk mapped gguf files and filters find_processes by owner") {
+    const std::string real_dir = "xray_m1007_real";
+    const std::string link_dir = "xray_m1007_link";
+    const std::string real_file = real_dir + "/secret.gguf";
+    const std::string link_file = link_dir + "/secret.gguf";
+
+    struct Cleanup {
+        std::string rf, rd, ld;
+        ~Cleanup() {
+            std::remove(rf.c_str());
+#if defined(_WIN32)
+            RemoveDirectoryA(ld.c_str());
+            RemoveDirectoryA(rd.c_str());
+#else
+            unlink(ld.c_str());
+            rmdir(rd.c_str());
+#endif
+        }
+    } cleanup{real_file, real_dir, link_dir};
+
+    std::error_code ec;
+    std::filesystem::create_directory(real_dir, ec);
+    const auto data = testgguf::build(page_tensors(1), 4096);
+    REQUIRE(testgguf::write(real_file, data));
+
+    bool made_link = false;
+#if defined(_WIN32)
+    RemoveDirectoryA(link_dir.c_str());
+    const std::string cmd = "cmd /c mklink /J " + link_dir + " " + real_dir + " >nul 2>&1";
+    made_link = (std::system(cmd.c_str()) == 0);
+#else
+    unlink(link_dir.c_str());
+    made_link = (symlink(real_dir.c_str(), link_dir.c_str()) == 0);
+#endif
+    REQUIRE(made_link);
+
+    // Collector must reject a mapped .gguf path traversing a junction/symlink.
+    {
+        auto fake = std::make_unique<FakeProbe>();
+        fake->views.push_back({link_file, kViewBase, data.size(), 0});
+        TelemetryHub hub(make_identity("test"), 64);
+        Cursor cur = hub.subscribe("", false);
+        CollectorOptions opts;
+        opts.min_model_bytes = 0;
+        Collector c(std::move(fake), &hub, opts);
+        REQUIRE(c.tick());
+        CHECK(c.models().empty());
+        const auto evs = drain_events(hub, cur);
+        CHECK(find(evs, "xray.model.unreadable") != nullptr);
+    }
+
+    // Positive control: the real non-junction path still attaches normally.
+    {
+        auto fake = std::make_unique<FakeProbe>();
+        fake->views.push_back({real_file, kViewBase, data.size(), 0});
+        fake->flags.assign(4, 0);
+        TelemetryHub hub(make_identity("test"), 64);
+        CollectorOptions opts;
+        opts.min_model_bytes = 0;
+        Collector c(std::move(fake), &hub, opts);
+        REQUIRE(c.tick());
+        CHECK_EQ(c.models().size(), static_cast<std::size_t>(1));
+    }
+
+#if defined(_WIN32)
+    // Non-disk device path must be rejected cleanly.
+    {
+        GgufError err;
+        CHECK(!read_gguf("\\\\.\\NUL", err).has_value());
+        CHECK(err.message.find("regular disk file") != std::string::npos);
+    }
+    // find_processes must match own process and exclude other-user/SYSTEM processes (services.exe).
+    {
+        const auto mine = find_processes("xray_tests");
+        CHECK(std::find(mine.begin(), mine.end(), self_pid()) != mine.end());
+        const auto sys = find_processes("services");
+        CHECK(sys.empty());
+    }
+#endif
+}
+
+TEST("collector: M10-08 isolates ETW session names, filters foreign PIDs, and surfaces dead tracer") {
+    // Part 1: Per-PID ETW session names prevent cross-instance session kill.
+    const std::wstring s1 = etw_session_name(1234);
+    const std::wstring s2 = etw_session_name(5678);
+    CHECK(s1 != s2);
+    CHECK(s1.find(L"1234") != std::wstring::npos);
+    CHECK(s2.find(L"5678") != std::wstring::npos);
+
+    // Part 2: A foreign valid PID must NOT match through a recycled TID; a header carrying no
+    // specific user process (unknown 0xFFFFFFFF, Idle 0, System 4) falls back to the TID.
+    CHECK(etw_fault_matches_target(1000, 1000, false));
+    CHECK(etw_fault_matches_target(0xFFFFFFFFu, 1000, true));
+    CHECK(etw_fault_matches_target(4, 1000, true));
+    CHECK(etw_fault_matches_target(0, 1000, true));
+    CHECK(!etw_fault_matches_target(2000, 1000, true));  // valid foreign PID + recycled TID -> reject
+    CHECK(!etw_fault_matches_target(2000, 1000, false));
+    CHECK(!etw_fault_matches_target(0xFFFFFFFFu, 1000, false));
+
+    // Part 3: Collector detects a stopped/failed tracer instead of emitting silent zeros.
+    Rig r("xray_m1008_dead.gguf", 4, CollectorOptions{}, true);
+    auto evs = r.tick();
+    CHECK_EQ(r.c->fault_status(), std::string("on"));
+    CHECK(find(evs, "xray.faults.sample") != nullptr);
+    const auto tabs1 = collect(evs, "xray.model.tensors");
+    REQUIRE(tabs1.size() == 1);
+    CHECK(tabs1[0]->get("attributes")->get("tensors")->items()[0].get("hard_faults_total") != nullptr);
+
+    // Simulate external ETW session stop.
+    r.ft->live = false;
+    r.ft->reason = "ETW session stopped externally";
+    evs = r.tick();
+    r.ft = nullptr;  // Collector destroyed the dead tracer during tick()
+    CHECK(r.c->fault_status().find("unavailable:") == 0);
+    CHECK(r.c->fault_status().find("ETW session stopped externally") != std::string::npos);
+    const Json* ft_ev = find(evs, "xray.fault_tracing");
+    REQUIRE(ft_ev != nullptr);
+    CHECK(ft_ev->get("attributes")->get("hard_fault_tracing")->str().find("unavailable:") == 0);
+    CHECK(find(evs, "xray.faults.sample") == nullptr);
+
+    // Subsequent keyframe must omit hard_faults_total (unknown, not silent 0).
+    r.advance_s(60);
+    evs = r.tick();
+    const auto tabs2 = collect(evs, "xray.model.tensors");
+    REQUIRE(tabs2.size() == 1);
+    CHECK(tabs2[0]->get("attributes")->get("tensors")->items()[0].get("hard_faults_total") == nullptr);
+}
+
+TEST("faults: ETW session owner PID parses only X-ray's own per-PID names") {
+    CHECK_EQ(etw_session_owner_pid(etw_session_name(1234)), 1234u);
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-1"), 1u);
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-4294967295"), 4294967295u);
+    CHECK_EQ(etw_session_owner_pid(etw_session_name(4294967295u)), 4294967295u);
+    // Not ours, or malformed: 0.
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults"), 0u);           // legacy name: no PID
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-"), 0u);          // empty suffix
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-0"), 0u);         // PID 0
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-0123"), 0u);      // leading zero
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-+12"), 0u);       // sign
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults--12"), 0u);
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-12a"), 0u);       // trailing junk
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-12 "), 0u);
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-4294967296"), 0u);   // > UINT32_MAX
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-99999999999"), 0u);  // 11 digits
+    CHECK_EQ(etw_session_owner_pid(L"sonderxrayhardfaults-12"), 0u);        // case matters
+    CHECK_EQ(etw_session_owner_pid(L"XSonderXrayHardFaults-12"), 0u);
+    CHECK_EQ(etw_session_owner_pid(L"NT Kernel Logger"), 0u);
+    CHECK_EQ(etw_session_owner_pid(L""), 0u);
+}
+
+namespace {
+EtwOwnerState fake_owner_state(std::uint32_t pid) {
+    switch (pid) {
+        case 100: return EtwOwnerState::live_xray;
+        case 200: return EtwOwnerState::live_other;
+        case 300: return EtwOwnerState::dead;
+        case 400: return EtwOwnerState::unknown;
+        default: return EtwOwnerState::dead;
+    }
+}
+EtwOwnerState must_not_be_asked(std::uint32_t) {
+    check::fail(__FILE__, __LINE__, "owner_state consulted for a name that needs no lookup");
+    return EtwOwnerState::dead;
+}
+}  // namespace
+
+TEST("faults: stale ETW sessions are the legacy name and dead or reused per-PID owners only") {
+    const std::uint32_t self = 500;
+    // Legacy fixed name from before per-PID sessions: always stale, no lookup.
+    CHECK(etw_session_is_stale(L"SonderXrayHardFaults", self, &must_not_be_asked));
+    // Our own session is never stale, no lookup.
+    CHECK(!etw_session_is_stale(etw_session_name(self), self, &must_not_be_asked));
+    // A live X-ray's session is kept.
+    CHECK(!etw_session_is_stale(etw_session_name(100), self, &fake_owner_state));
+    // The PID is alive but is not an X-ray (PID reuse): stale.
+    CHECK(etw_session_is_stale(etw_session_name(200), self, &fake_owner_state));
+    // The owner is gone: stale.
+    CHECK(etw_session_is_stale(etw_session_name(300), self, &fake_owner_state));
+    // Could not tell (access denied): kept.
+    CHECK(!etw_session_is_stale(etw_session_name(400), self, &fake_owner_state));
+    // Names that are not X-ray's are never touched, no lookup.
+    CHECK(!etw_session_is_stale(L"NT Kernel Logger", self, &must_not_be_asked));
+    CHECK(!etw_session_is_stale(L"SonderXrayHardFaults-0300", self, &must_not_be_asked));
+    CHECK(!etw_session_is_stale(L"SonderXrayHardFaults-300x", self, &must_not_be_asked));
+    CHECK(!etw_session_is_stale(L"Eventlog-Security", self, &must_not_be_asked));
+    // Without a way to look owners up nothing per-PID is stopped.
+    CHECK(!etw_session_is_stale(etw_session_name(300), self, nullptr));
+}
+
+TEST("faults: X-ray image check compares file names case-insensitively") {
+    const std::wstring own = L"C:\\tools\\xray\\sonder-xray.exe";
+    CHECK(is_xray_image(L"D:\\other\\place\\SONDER-XRAY.EXE", own));
+    CHECK(is_xray_image(L"sonder-xray.exe", L""));
+    CHECK(is_xray_image(L"\\\\?\\C:\\a\\renamed-xray.exe", L"C:\\b\\Renamed-Xray.exe"));  // a renamed X-ray
+    CHECK(!is_xray_image(L"C:\\Windows\\System32\\svchost.exe", own));
+    CHECK(!is_xray_image(L"C:\\x\\sonder-xray.exe.bak", own));
+    CHECK(!is_xray_image(L"C:\\sonder-xray.exe\\", own));  // a directory, no file name
+    CHECK(!is_xray_image(L"", own));
+}
+
+TEST("faults: thread snapshot keeps threads started during it and drops those that ended") {
+    // Snapshot saw 1, 2, 3. While it was taken: 4 started, 2 ended, 5 started then
+    // ended, 3 ended and its TID was reused by a new thread of the target.
+    std::unordered_set<std::uint32_t> snap{1, 2, 3};
+    merge_thread_snapshot(snap, {{4, true}, {2, false}, {5, true}, {5, false}, {3, false}, {3, true}});
+    CHECK_EQ(snap, (std::unordered_set<std::uint32_t>{1, 3, 4}));
+    // No events: the snapshot stands as taken.
+    std::unordered_set<std::uint32_t> same{7, 8};
+    merge_thread_snapshot(same, {});
+    CHECK_EQ(same, (std::unordered_set<std::uint32_t>{7, 8}));
+    // An end for a TID the snapshot lacks is harmless.
+    std::unordered_set<std::uint32_t> lack{1};
+    merge_thread_snapshot(lack, {{9, false}});
+    CHECK_EQ(lack, (std::unordered_set<std::uint32_t>{1}));
+}
+
+TEST("collector: M10-09 omits full host path from xray.model.unreadable reason") {
+    const std::string nested_path = "xray_m1009_private_folder/sub_secret/missing_model.gguf";
+    GgufError gerr;
+    CHECK(!read_gguf(nested_path, gerr).has_value());
+    CHECK(gerr.message.find("xray_m1009_private_folder") == std::string::npos);
+    CHECK(gerr.message.find("sub_secret") == std::string::npos);
+
+    auto fake = std::make_unique<FakeProbe>();
+    fake->views.push_back({nested_path, kViewBase, 2 * kMiB, 0});
+    TelemetryHub hub(make_identity("test"), 64);
+    Cursor cur = hub.subscribe("", false);
+    CollectorOptions opts;
+    opts.min_model_bytes = 0;
+    Collector c(std::move(fake), &hub, opts);
+    REQUIRE(c.tick());
+    const auto evs = drain_events(hub, cur);
+    const Json* un = find(evs, "xray.model.unreadable");
+    REQUIRE(un != nullptr);
+    CHECK_EQ(un->get("attributes")->get("model_file")->str(), std::string("missing_model.gguf"));
+    const std::string reason = un->get("attributes")->get("reason")->str();
+    CHECK(reason.find("xray_m1009_private_folder") == std::string::npos);
+    CHECK(reason.find("sub_secret") == std::string::npos);
+    CHECK(reason.find(nested_path) == std::string::npos);
+}
+
+TEST("console: M10-12 sanitizes ANSI/OSC/C1 escape sequences in rendered frame") {
+    const std::string path = "xray_m1012_ansi.gguf";
+    const std::string hostile_arch = std::string("\x1b]52;c;YWJj\x07llama-caf\xC3\xA9\xC2\x9B" "31m\x9B" "2J");
+    const auto data = testgguf::build(page_tensors(2), 4096, hostile_arch);
+    REQUIRE(testgguf::write(path, data));
+    {
+        auto fake = std::make_unique<FakeProbe>();
+        fake->pi.name = std::string("infer\x1b]0;pwn\x07.exe");
+        fake->views.push_back({path, kViewBase, data.size(), 0});
+        fake->flags.assign(4, 0);
+        TelemetryHub hub(make_identity("test"), 64);
+        CollectorOptions opts;
+        opts.min_model_bytes = 0;
+        Collector c(std::move(fake), &hub, opts);
+        c.set_si_links({{path, std::string("mod\x1b[31m\xC2\x9D" "0;x\x07"), "mi-1"}}, "si-1");
+        REQUIRE(c.tick());
+        REQUIRE(c.models().size() == 1);
+
+        ConsoleOptions co;
+        co.unicode = false;
+        co.color = false;
+        const std::string frame = render_frame(c, co, 0.0);
+        CHECK(frame.find('\x1b') == std::string::npos);
+        CHECK(frame.find('\x07') == std::string::npos);
+        CHECK(frame.find("\xC2\x9B") == std::string::npos);
+        CHECK(frame.find("\xC2\x9D") == std::string::npos);
+        CHECK(frame.find('\x9B') == std::string::npos);
+        CHECK(frame.find("xray_m1012_ansi.gguf") != std::string::npos);
+        CHECK(frame.find("llama-caf\xC3\xA9") != std::string::npos);  // valid UTF-8 preserved
+        CHECK(frame.find("SI model mod?") != std::string::npos);
+    }
+    std::remove(path.c_str());
 }

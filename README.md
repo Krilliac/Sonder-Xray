@@ -118,9 +118,10 @@ engine load, and hard faults when tracing is on.
 Add `http://127.0.0.1:11439` as a producer (base URL; discovery is at
 `/.well-known/sonder-telemetry`). X-ray serves the Live producer protocol v1:
 SSE and NDJSON streams, `Last-Event-ID` resume across its two sequence
-streams (a malformed `Last-Event-ID` header or `last_event_id` query value is answered
-with HTTP 400 `invalid_last_event_id`; a well-formed id from another instance replays
-from the start of the retained window), keepalives, an exact-match CORS allowlist, optional bearer auth and
+streams (a malformed or unknown-instance `Last-Event-ID` header or `last_event_id`
+query value falls back to replaying from the start of the retained window per Live
+producer protocol v1), keepalives, an exact-match CORS allowlist, loopback `Host`
+header validation, optional bearer auth and
 at most 8 subscribers. Events are listed in [docs/EVENTS.md](docs/EVENTS.md).
 
 Run it next to Sonder-Inference on the same host: both use the host

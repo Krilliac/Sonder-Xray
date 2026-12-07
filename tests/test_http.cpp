@@ -106,7 +106,7 @@ struct Fixture {
 
 TEST("http: discovery document") {
     Fixture f;
-    const auto resp = request(f.server->port(), "GET /.well-known/sonder-telemetry HTTP/1.1\r\nHost: x\r\n\r\n");
+    const auto resp = request(f.server->port(), "GET /.well-known/sonder-telemetry HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     CHECK(resp.rfind("HTTP/1.1 200", 0) == 0);
     auto d = Json::parse(body_of(resp));
     REQUIRE(d.has_value());
@@ -127,7 +127,7 @@ TEST("http: SSE stream with retry, ids and resume") {
     f.hub.emit("xray.attached", a);
     f.hub.emit("xray.residency.sample", a, Stream::samples);
     f.hub.emit("xray.model.mapped", a);
-    const auto resp = request(f.server->port(), "GET /v1/telemetry/sse HTTP/1.1\r\nHost: x\r\nLast-Event-ID: xr-0123456789ab-0\r\n\r\n",
+    const auto resp = request(f.server->port(), "GET /v1/telemetry/sse HTTP/1.1\r\nHost: 127.0.0.1\r\nLast-Event-ID: xr-0123456789ab-0\r\n\r\n",
                               "id: xr-0123456789ab-1\n");
     CHECK(resp.find("text/event-stream") != std::string::npos);
     CHECK(body_of(resp).rfind("retry: 2000\n\n", 0) == 0);
@@ -136,21 +136,20 @@ TEST("http: SSE stream with retry, ids and resume") {
     CHECK(resp.find("id: xr-0123456789ab-1\n") != std::string::npos);
 }
 
-TEST("http: malformed resume cursor is rejected with 400") {
+TEST("http: malformed resume cursor replays from retained window") {
     Fixture f;
-    for (const char* path : {"/v1/telemetry/ndjson", "/v1/telemetry/sse"}) {
-        const auto q = request(f.server->port(), std::string("GET ") + path + "?last_event_id=27 HTTP/1.1\r\nHost: x\r\n\r\n", "\r\n\r\n");
-        CHECK(q.rfind("HTTP/1.1 400", 0) == 0);
-        CHECK(q.find("invalid_last_event_id") != std::string::npos);
-        CHECK(q.find("invalid_request_error") != std::string::npos);
-        const auto h = request(f.server->port(), std::string("GET ") + path + " HTTP/1.1\r\nHost: x\r\nLast-Event-ID: 27\r\n\r\n", "\r\n\r\n");
-        CHECK(h.rfind("HTTP/1.1 400", 0) == 0);
-        CHECK(h.find("text/event-stream") == std::string::npos);
-    }
-    // A well-formed id from another instance still replays from the start.
     Json a = Json::object();
     f.hub.emit("xray.attached", a);
-    const auto ok = request(f.server->port(), "GET /v1/telemetry/ndjson?last_event_id=xr-other-9 HTTP/1.1\r\nHost: x\r\n\r\n", "}\n");
+    for (const char* path : {"/v1/telemetry/ndjson", "/v1/telemetry/sse"}) {
+        const auto q = request(f.server->port(), std::string("GET ") + path + "?last_event_id=27 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "xray.attached");
+        CHECK(q.rfind("HTTP/1.1 200", 0) == 0);
+        CHECK(q.find("xray.attached") != std::string::npos);
+        const auto h = request(f.server->port(), std::string("GET ") + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nLast-Event-ID: 27\r\n\r\n", "xray.attached");
+        CHECK(h.rfind("HTTP/1.1 200", 0) == 0);
+        CHECK(h.find("xray.attached") != std::string::npos);
+    }
+    // A well-formed id from another instance still replays from the start.
+    const auto ok = request(f.server->port(), "GET /v1/telemetry/ndjson?last_event_id=xr-other-9 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "}\n");
     CHECK(ok.rfind("HTTP/1.1 200", 0) == 0);
     CHECK(ok.find("xray.attached") != std::string::npos);
 }
@@ -159,7 +158,7 @@ TEST("http: NDJSON stream and keepalive") {
     Fixture f;
     Json a = Json::object();
     f.hub.emit("xray.attached", a);
-    const auto resp = request(f.server->port(), "GET /v1/telemetry?format=ndjson HTTP/1.1\r\nHost: x\r\n\r\n", "}\n\n");
+    const auto resp = request(f.server->port(), "GET /v1/telemetry?format=ndjson HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "}\n\n");
     CHECK(resp.find("application/x-ndjson") != std::string::npos);
     const auto body = body_of(resp);
     auto line = Json::parse(body.substr(0, body.find('\n')));
@@ -170,12 +169,12 @@ TEST("http: NDJSON stream and keepalive") {
 TEST("http: CORS allowlist and preflight") {
     Fixture f;
     auto ok = request(f.server->port(),
-                      "OPTIONS /v1/telemetry/sse HTTP/1.1\r\nHost: x\r\nOrigin: http://127.0.0.1:5173\r\n\r\n");
+                      "OPTIONS /v1/telemetry/sse HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:5173\r\n\r\n");
     CHECK(ok.rfind("HTTP/1.1 204", 0) == 0);
     CHECK(ok.find("Access-Control-Allow-Origin: http://127.0.0.1:5173") != std::string::npos);
     CHECK(ok.find("Last-Event-ID") != std::string::npos);
     auto bad = request(f.server->port(),
-                       "GET /.well-known/sonder-telemetry HTTP/1.1\r\nHost: x\r\nOrigin: http://evil.example\r\n\r\n");
+                       "GET /.well-known/sonder-telemetry HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://evil.example\r\n\r\n");
     CHECK(bad.rfind("HTTP/1.1 403", 0) == 0);
     CHECK(bad.find("forbidden_origin") != std::string::npos);
     CHECK(bad.find("Access-Control-Allow-Origin") == std::string::npos);
@@ -183,22 +182,22 @@ TEST("http: CORS allowlist and preflight") {
 
 TEST("http: bearer token") {
     Fixture f("s3cret");
-    auto no = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: x\r\n\r\n");
+    auto no = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     CHECK(no.rfind("HTTP/1.1 401", 0) == 0);
-    auto wrong = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer nope\r\n\r\n");
+    auto wrong = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer nope\r\n\r\n");
     CHECK(wrong.rfind("HTTP/1.1 401", 0) == 0);
-    auto yes = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\n\r\n");
+    auto yes = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer s3cret\r\n\r\n");
     CHECK(yes.rfind("HTTP/1.1 200", 0) == 0);
     CHECK(body_of(yes).find("ready") != std::string::npos);
     auto pre = request(f.server->port(),
-                       "OPTIONS /v1/xray/health HTTP/1.1\r\nHost: x\r\nOrigin: http://localhost:5173\r\n\r\n");
+                       "OPTIONS /v1/xray/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:5173\r\n\r\n");
     CHECK(pre.rfind("HTTP/1.1 204", 0) == 0);  // preflight needs no token
 }
 
 TEST("http: unknown route and method") {
     Fixture f;
-    CHECK(request(f.server->port(), "GET /nope HTTP/1.1\r\nHost: x\r\n\r\n").rfind("HTTP/1.1 404", 0) == 0);
-    CHECK(request(f.server->port(), "POST /v1/xray/health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+    CHECK(request(f.server->port(), "GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").rfind("HTTP/1.1 404", 0) == 0);
+    CHECK(request(f.server->port(), "POST /v1/xray/health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
               .rfind("HTTP/1.1 405", 0) == 0);
 }
 
@@ -218,7 +217,7 @@ TEST("http: stop() closes stalled clients and joins workers promptly") {
     }
     // Also hold an open SSE subscriber stream.
     sock_t sse = connect_to(f.server->port());
-    const char* sse_req = "GET /v1/telemetry/sse HTTP/1.1\r\nHost: x\r\n\r\n";
+    const char* sse_req = "GET /v1/telemetry/sse HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
     ::send(sse, sse_req, static_cast<int>(std::strlen(sse_req)), 0);
     char hdr[512];
     const int got = ::recv(sse, hdr, sizeof hdr, 0);
@@ -284,7 +283,7 @@ TEST("http: enforces concurrent connection cap and recovers after clients close"
     bool recovered = false;
     for (int tries = 0; tries < 20; ++tries) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        const auto resp = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: x\r\n\r\n");
+        const auto resp = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         if (resp.rfind("HTTP/1.1 200", 0) == 0) {
             recovered = true;
             break;
@@ -530,4 +529,292 @@ TEST("si link: read_ready_file validates loopback URL and pid bounds") {
         err.clear();
         CHECK(!read_ready_file(f.path, err).has_value());
     }
+}
+
+namespace {
+
+struct ScriptedLoopbackServer {
+    sock_t listen_fd =
+#if defined(_WIN32)
+        INVALID_SOCKET;
+#else
+        -1;
+#endif
+    int port = 0;
+    std::atomic<bool> stop_flag{false};
+    std::mutex mu;
+    std::vector<std::string> responses;
+    std::size_t next_idx = 0;
+    std::thread worker;
+#if defined(_WIN32)
+    bool wsa = false;
+#endif
+
+    explicit ScriptedLoopbackServer(std::vector<std::string> resps) : responses(std::move(resps)) {
+#if defined(_WIN32)
+        WSADATA wd;
+        wsa = (WSAStartup(MAKEWORD(2, 2), &wd) == 0);
+#endif
+        listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || ::listen(listen_fd, 8) != 0)
+            throw std::runtime_error("ScriptedLoopbackServer bind/listen failed");
+        socklen_t sl = sizeof addr;
+        getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &sl);
+        port = ntohs(addr.sin_port);
+        worker = std::thread([this] {
+            while (!stop_flag.load()) {
+                sock_t c = ::accept(listen_fd, nullptr, nullptr);
+#if defined(_WIN32)
+                if (c == INVALID_SOCKET) break;
+                DWORD tv = 1000;
+                setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof tv);
+#else
+                if (c < 0) break;
+                timeval tv{1, 0};
+                setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+#endif
+                char buf[4096];
+                std::string req;
+                while (req.find("\r\n\r\n") == std::string::npos && req.size() < 8192) {
+                    const int n = ::recv(c, buf, sizeof buf, 0);
+                    if (n <= 0) break;
+                    req.append(buf, static_cast<std::size_t>(n));
+                }
+                std::string resp;
+                {
+                    std::lock_guard<std::mutex> l(mu);
+                    if (next_idx < responses.size()) resp = responses[next_idx++];
+                }
+                if (!resp.empty()) ::send(c, resp.data(), static_cast<int>(resp.size()), 0);
+                close_s(c);
+            }
+        });
+    }
+
+    ~ScriptedLoopbackServer() {
+        stop_flag = true;
+#if defined(_WIN32)
+        if (listen_fd != INVALID_SOCKET) closesocket(listen_fd);
+#else
+        if (listen_fd >= 0) {
+            ::shutdown(listen_fd, SHUT_RDWR);
+            ::close(listen_fd);
+        }
+#endif
+        if (worker.joinable()) worker.join();
+#if defined(_WIN32)
+        if (wsa) WSACleanup();
+#endif
+    }
+};
+
+}  // namespace
+
+TEST("http: M10-06 M12-03 enforces loopback Host header to block DNS rebinding") {
+    Fixture f;
+    const std::string pstr = std::to_string(f.server->port());
+
+    // Rebinding / non-loopback / missing / duplicate Host headers must be rejected with 403 forbidden_host.
+    for (const std::string& raw : {
+             std::string("GET /.well-known/sonder-telemetry HTTP/1.1\r\nHost: x\r\n\r\n"),
+             std::string("GET /v1/xray/health HTTP/1.1\r\nHost: rebind.attacker.example:" + pstr + "\r\n\r\n"),
+             std::string("GET /v1/telemetry/sse HTTP/1.1\r\nHost: 127.0.0.1.evil.example:" + pstr + "\r\n\r\n"),
+             std::string("GET /v1/xray/health HTTP/1.1\r\nHost: 127.1:" + pstr + "\r\n\r\n"),
+             std::string("OPTIONS /v1/telemetry/sse HTTP/1.1\r\nHost: rebind.attacker.example:" + pstr +
+                         "\r\nOrigin: http://127.0.0.1:5173\r\n\r\n"),
+             std::string("GET /v1/xray/health HTTP/1.1\r\n\r\n"),
+             std::string("GET /v1/xray/health HTTP/1.1\r\nHost: 127.0.0.1:" + pstr + "\r\nHost: evil.example\r\n\r\n"),
+         }) {
+        const auto resp = request(f.server->port(), raw, "\r\n\r\n");
+        CHECK(resp.rfind("HTTP/1.1 403", 0) == 0);
+        CHECK(resp.find("forbidden_host") != std::string::npos);
+        CHECK(resp.find("Access-Control-Allow-Origin") == std::string::npos);
+    }
+
+    // Valid loopback Host headers must succeed.
+    for (const std::string& host : {
+             std::string("127.0.0.1:" + pstr),
+             std::string("127.0.0.1"),
+             std::string("127.0.0.2:" + pstr),
+             std::string("localhost:" + pstr),
+             std::string("LOCALHOST"),
+             std::string("[::1]:" + pstr),
+             std::string("[::1]"),
+         }) {
+        const auto resp = request(f.server->port(), "GET /v1/xray/health HTTP/1.1\r\nHost: " + host + "\r\n\r\n");
+        CHECK(resp.rfind("HTTP/1.1 200", 0) == 0);
+    }
+}
+
+TEST("si link: M10-10 rejects overflowing, truncated, and malformed chunked responses") {
+    const std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    ScriptedLoopbackServer srv({
+        // 0: LP64 wraparound payload (2^64 - 20)
+        hdr + "ffffffffffffffec\r\n{\"ok\":1}",
+        // 1: Truncated chunk claiming 0x100 bytes
+        hdr + "100\r\n{\"ok\":1}",
+        // 2: Missing CRLF after chunk payload
+        hdr + "8\r\n{\"ok\":1}XX0\r\n\r\n",
+        // 3: Missing terminating 0\r\n\r\n chunk
+        hdr + "8\r\n{\"ok\":1}\r\n",
+        // 4: Non-hex garbage chunk length
+        hdr + "zz\r\n{\"ok\":1}\r\n0\r\n\r\n",
+        // 5: Valid RFC 9112 chunked response with chunk extension and multiple chunks
+        hdr + "4;ext=val\r\n{\"a\"\r\n6\r\n:1234}\r\n0\r\n\r\n",
+    });
+    const std::string url = "http://127.0.0.1:" + std::to_string(srv.port) + "/v1/sonder/health";
+    std::string err;
+    for (int i = 0; i < 5; ++i) {
+        err.clear();
+        auto r = http_get_json(url, "", err);
+        CHECK(!r.has_value());
+    }
+    err.clear();
+    auto ok = http_get_json(url, "", err);
+    REQUIRE(ok.has_value());
+    CHECK_EQ(ok->get("a")->as_int(), 1234LL);
+}
+
+TEST("si link: chunked decoding of many 1-byte chunks is linear") {
+    // 1M one-byte chunks (6 MB of body). Searching the whole remaining body for a chunk
+    // extension per chunk made this quadratic (about 3 TB of scanning: 400k chunks still
+    // finished in about 6 s with a vectorised find, too close to any safe bound).
+    constexpr std::size_t kChunks = 1000000;
+    std::string body;
+    body.reserve(kChunks * 6 + 5);
+    std::string want;
+    want.reserve(kChunks);
+    for (std::size_t i = 0; i < kChunks; ++i) {
+        const char c = static_cast<char>('a' + i % 26);
+        body += "1\r\n";
+        body += c;
+        body += "\r\n";
+        want += c;
+    }
+    body += "0\r\n\r\n";
+    std::string out, err;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = decode_chunked_body(body, out, err);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(ok);
+    CHECK(out == want);
+    // Linear takes milliseconds; the bound only has to catch the quadratic scan.
+    CHECK(secs < 10.0);
+    // A chunk extension is still honoured, and a ';' in a later chunk's data is not
+    // taken for an extension of an earlier size line.
+    CHECK(decode_chunked_body("2;name=v\r\nab\r\n3\r\n;;;\r\n0\r\n\r\n", out, err));
+    CHECK_EQ(out, std::string("ab;;;"));
+    CHECK(!decode_chunked_body("2\r\na;b\r\n0\r\n\r\n", out, err));  // 2 bytes then no CRLF
+}
+
+TEST("si link: fetch_si_health accepts only a parsed 2xx status") {
+    const std::string ok_body = R"({"instance_id":"si-1","process":{"pid":777},"models":[{"id":"qwen","file":"qwen.gguf"}]})";
+    const std::string other_body = R"({"instance_id":"si-2","process":{"pid":888},"models":[]})";
+    auto mk = [](const std::string& status_line, const std::string& body) {
+        return status_line + "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+               "\r\nConnection: close\r\n\r\n" + body;
+    };
+    ScriptedLoopbackServer srv({
+        mk("HTTP/1.1 200 OK", ok_body),
+        mk("HTTP/1.1 abc Weird", other_body),  // unparseable status: was 0 and passed
+        mk("HTTP/1.1 2000 OK", other_body),     // four digits
+        mk("XTTP/1.1 200 OK", other_body),      // not HTTP
+        mk("HTTP/1.1 204", other_body),         // 2xx with no reason phrase
+    });
+    const std::string base = "http://127.0.0.1:" + std::to_string(srv.port);
+    SiInfo info;
+    std::string err;
+    int status = -1;
+    REQUIRE(fetch_si_health(base, "", info, err, &status));
+    CHECK_EQ(status, 200);
+    REQUIRE(info.models.size() == 1);
+    for (int i = 0; i < 3; ++i) {
+        err.clear();
+        status = -1;
+        CHECK(!fetch_si_health(base, "", info, err, &status));
+        CHECK_EQ(status, 0);
+        CHECK(err.find("status") != std::string::npos);
+        // The failed poll leaves the previous health untouched.
+        CHECK_EQ(info.instance_id, std::string("si-1"));
+        REQUIRE(info.models.size() == 1);
+    }
+    err.clear();
+    CHECK(fetch_si_health(base, "", info, err, &status));
+    CHECK_EQ(status, 204);
+    CHECK_EQ(info.instance_id, std::string("si-2"));
+    CHECK(info.models.empty());
+}
+
+TEST("si link: M10-11 fetch_si_health preserves linked models on non-2xx JSON errors") {
+    const std::string ok_body =
+        R"({"instance_id":"si-1","process":{"pid":777},"models":[{"id":"qwen","file":"qwen.gguf","model_instance_id":"mi-1"}]})";
+    const std::string err_401 = R"({"error":{"message":"unauthorized","type":"authentication_error","code":"unauthorized"}})";
+    const std::string err_503 = R"({"error":{"message":"overloaded","type":"server_error","code":"overloaded"}})";
+    const std::string err_429 = R"({"error":{"message":"rate limited","type":"rate_limit_error","code":"rate_limit"}})";
+    auto mk = [](const std::string& status_line, const std::string& body) {
+        return "HTTP/1.1 " + status_line + "\r\nContent-Type: application/json\r\nContent-Length: " +
+               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    };
+    ScriptedLoopbackServer srv({
+        mk("200 OK", ok_body),
+        mk("401 Unauthorized", err_401),
+        mk("503 Service Unavailable", err_503),
+        mk("429 Too Many Requests", err_429),
+    });
+    const std::string base = "http://127.0.0.1:" + std::to_string(srv.port);
+    SiInfo info;
+    std::string err;
+    int status = 0;
+    REQUIRE(fetch_si_health(base, "tok", info, err, &status));
+    CHECK_EQ(status, 200);
+    REQUIRE(info.models.size() == 1);
+    CHECK_EQ(info.models[0].file, std::string("qwen.gguf"));
+
+    // Non-2xx JSON error responses must return false, report HTTP status, and preserve info.models.
+    for (int want_status : {401, 503, 429}) {
+        err.clear();
+        status = 0;
+        CHECK(!fetch_si_health(base, "tok", info, err, &status));
+        CHECK_EQ(status, want_status);
+        CHECK(err.find(std::to_string(want_status)) != std::string::npos);
+        REQUIRE(info.models.size() == 1);
+        CHECK_EQ(info.models[0].file, std::string("qwen.gguf"));
+        CHECK_EQ(info.models[0].model_instance_id, std::string("mi-1"));
+    }
+}
+
+TEST("http: M12-06 malformed Last-Event-ID falls back to retained window per Protocol v1") {
+    Fixture f;
+    Json a = Json::object();
+    a.set("x", 1);
+    f.hub.emit("xray.attached", a);
+    f.hub.emit("xray.residency.sample", a, Stream::samples);
+    f.hub.emit("xray.model.mapped", a);
+
+    // Malformed query param and header on both NDJSON and SSE must answer 200 and replay retained window.
+    const auto q_nd = request(f.server->port(),
+                              "GET /v1/telemetry/ndjson?last_event_id=27 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                              "xray.model.mapped");
+    CHECK(q_nd.rfind("HTTP/1.1 200", 0) == 0);
+    CHECK(q_nd.find("xray.attached") != std::string::npos);
+
+    const auto h_sse = request(f.server->port(),
+                               "GET /v1/telemetry/sse HTTP/1.1\r\nHost: 127.0.0.1\r\nLast-Event-ID: 27\r\n\r\n",
+                               "id: xr-0123456789ab-1\n");
+    CHECK(h_sse.rfind("HTTP/1.1 200", 0) == 0);
+    CHECK(h_sse.find("text/event-stream") != std::string::npos);
+    CHECK(h_sse.find("id: xr-0123456789ab-0\n") != std::string::npos);
+
+    // Mixed valid main cursor + malformed member: resumes main stream and replays samples stream.
+    const auto mixed = request(f.server->port(),
+                               "GET /v1/telemetry/sse HTTP/1.1\r\nHost: 127.0.0.1\r\nLast-Event-ID: xr-0123456789ab-0,junk\r\n\r\n",
+                               "id: xr-0123456789ab-1\n");
+    CHECK(mixed.rfind("HTTP/1.1 200", 0) == 0);
+    CHECK(mixed.find("id: xr-0123456789ab-0\n") == std::string::npos);
+    CHECK(mixed.find("id: xr-0123456789ab-s0\n") != std::string::npos);
+    CHECK(mixed.find("id: xr-0123456789ab-1\n") != std::string::npos);
 }

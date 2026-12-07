@@ -302,26 +302,98 @@ std::optional<Json> http_get_json(const std::string& url, const std::string& tok
         err = "malformed HTTP response";
         return std::nullopt;
     }
-    if (status) *status = std::atoi(resp.c_str() + 9);
+    if (status) {
+        // "HTTP/x.y NNN" then a space or the line end; anything else leaves status 0.
+        *status = 0;
+        if (resp.compare(0, 5, "HTTP/") == 0 && resp[8] == ' ' && std::isdigit(static_cast<unsigned char>(resp[9])) &&
+            std::isdigit(static_cast<unsigned char>(resp[10])) && std::isdigit(static_cast<unsigned char>(resp[11])) &&
+            (resp[12] == ' ' || resp[12] == '\r'))
+            *status = (resp[9] - '0') * 100 + (resp[10] - '0') * 10 + (resp[11] - '0');
+    }
     std::string body = resp.substr(hdr_end + 4);
     std::string headers = resp.substr(0, hdr_end);
     for (auto& c : headers) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (headers.find("transfer-encoding: chunked") != std::string::npos) {
         std::string out;
-        std::size_t p = 0;
-        while (p < body.size()) {
-            const auto eol = body.find("\r\n", p);
-            if (eol == std::string::npos) break;
-            const std::size_t n = std::strtoul(body.substr(p, eol - p).c_str(), nullptr, 16);
-            if (n == 0) break;
-            out += body.substr(eol + 2, n);
-            p = eol + 2 + n + 2;
-        }
+        if (!decode_chunked_body(body, out, err)) return std::nullopt;
         body.swap(out);
     }
     auto j = Json::parse(body, &err);
     if (!j) err = "health is not JSON: " + err;
     return j;
+}
+
+bool decode_chunked_body(const std::string& body, std::string& out, std::string& err, std::size_t max_bytes) {
+    out.clear();
+    std::size_t p = 0;
+    while (p < body.size()) {
+        const auto eol = body.find("\r\n", p);
+        if (eol == std::string::npos) {
+            err = "malformed chunked response: missing chunk size CRLF";
+            return false;
+        }
+        // The size ends at a chunk extension (';') or the line's CRLF. Searching only the
+        // size line keeps the decode linear: a search to the end of the body would rescan
+        // the rest of it for every chunk (quadratic on many small chunks).
+        std::size_t size_end = eol;
+        for (std::size_t i = p; i < eol; ++i)
+            if (body[i] == ';') {
+                size_end = i;
+                break;
+            }
+        while (size_end > p && (body[size_end - 1] == ' ' || body[size_end - 1] == '\t')) --size_end;
+        if (size_end == p) {
+            err = "malformed chunked response: empty chunk size";
+            return false;
+        }
+        std::uint64_t n = 0;
+        for (std::size_t i = p; i < size_end; ++i) {
+            const char c = body[i];
+            unsigned digit = 0;
+            if (c >= '0' && c <= '9') digit = static_cast<unsigned>(c - '0');
+            else if (c >= 'a' && c <= 'f') digit = static_cast<unsigned>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') digit = static_cast<unsigned>(c - 'A' + 10);
+            else {
+                err = "malformed chunked response: non-hex chunk size";
+                return false;
+            }
+            if (n > (std::numeric_limits<std::uint64_t>::max() - digit) / 16) {
+                err = "malformed chunked response: chunk size overflow";
+                return false;
+            }
+            n = n * 16 + digit;
+            if (n > max_bytes) {
+                err = "chunked response exceeds size limit";
+                return false;
+            }
+        }
+        const std::size_t data_start = eol + 2;
+        if (n == 0) {
+            // Final 0-length chunk must end with CRLF (empty trailer) or trailer lines ending with CRLFCRLF.
+            if (body.size() - data_start >= 2 && body[data_start] == '\r' && body[data_start + 1] == '\n') return true;
+            if (body.find("\r\n\r\n", data_start) != std::string::npos) return true;
+            err = "malformed chunked response: missing final CRLF";
+            return false;
+        }
+        if (n > body.size() - data_start) {
+            err = "truncated chunked response";
+            return false;
+        }
+        const std::size_t chunk_len = static_cast<std::size_t>(n);
+        if (chunk_len > max_bytes - out.size()) {
+            err = "chunked response exceeds size limit";
+            return false;
+        }
+        if (body.size() - (data_start + chunk_len) < 2 || body[data_start + chunk_len] != '\r' ||
+            body[data_start + chunk_len + 1] != '\n') {
+            err = "malformed chunked response: missing chunk terminator CRLF";
+            return false;
+        }
+        out.append(body, data_start, chunk_len);
+        p = data_start + chunk_len + 2;
+    }
+    err = "truncated chunked response: missing terminating chunk";
+    return false;
 }
 
 void apply_health(const Json& h, SiInfo& info) {
@@ -349,6 +421,37 @@ void apply_health(const Json& h, SiInfo& info) {
             if (!l.file.empty()) info.models.push_back(l);
         }
     }
+}
+
+bool fetch_si_health(const std::string& si_url, const std::string& token, SiInfo& info, std::string& err,
+                     int* status_out) {
+    if (si_url.empty()) return false;
+    std::string base = si_url;
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    int status = 0;
+    auto h = http_get_json(base + "/v1/sonder/health", token, err, &status);
+    if (status_out) *status_out = status;
+    if (!h && status == 0) return false;  // no HTTP response at all: http_get_json set err
+    // Only a parsed 2xx status is success; 0 (an unparseable status line) is not.
+    if (status < 200 || status >= 300) {
+        std::string detail;
+        if (h && h->is_object()) {
+            if (const Json* eo = h->get("error"); eo && eo->is_object()) {
+                if (const Json* msg = eo->get("message"); msg && msg->is_string() && !msg->str().empty()) {
+                    detail = ": " + msg->str().substr(0, 200);
+                }
+            }
+        }
+        err = status == 0 ? std::string("malformed HTTP status line") : "HTTP " + std::to_string(status) + detail;
+        return false;
+    }
+    if (!h) return false;
+    if (!h->is_object()) {
+        err = "health response is not a JSON object";
+        return false;
+    }
+    apply_health(*h, info);
+    return true;
 }
 
 std::optional<SiInfo> read_ready_file(const std::string& path, std::string& err) {

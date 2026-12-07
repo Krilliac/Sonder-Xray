@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <string_view>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -39,6 +40,75 @@ namespace {
 std::string lower(std::string s) {
     for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
+}
+
+bool is_ipv4_loopback_literal(std::string_view host) noexcept {
+    int octets = 0;
+    int first = -1;
+    std::size_t i = 0;
+    while (true) {
+        if (i >= host.size() || host[i] < '0' || host[i] > '9') return false;
+        const std::size_t start = i;
+        int value = 0;
+        while (i < host.size() && host[i] >= '0' && host[i] <= '9') {
+            if (i - start >= 3) return false;
+            value = value * 10 + (host[i] - '0');
+            ++i;
+        }
+        if (value > 255 || (i - start > 1 && host[start] == '0')) return false;
+        if (octets == 0) first = value;
+        ++octets;
+        if (i == host.size()) break;
+        if (host[i] != '.' || octets == 4) return false;
+        ++i;
+    }
+    return octets == 4 && first == 127;
+}
+
+bool valid_host_port(std::string_view port) noexcept {
+    if (port.empty() || port.size() > 5) return false;
+    unsigned long v = 0;
+    for (char c : port) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + static_cast<unsigned long>(c - '0');
+    }
+    return v >= 1 && v <= 65535;
+}
+
+bool is_loopback_host_header(std::string_view host) noexcept {
+    if (host.empty()) return false;
+    std::string_view name = host;
+    std::string_view port;
+    if (host.front() == '[') {
+        const std::size_t close = host.find(']');
+        if (close == std::string_view::npos) return false;
+        name = host.substr(0, close + 1);
+        const std::string_view rest = host.substr(close + 1);
+        if (!rest.empty()) {
+            if (rest.front() != ':') return false;
+            port = rest.substr(1);
+            if (!valid_host_port(port)) return false;
+        }
+        return name == "[::1]";
+    }
+    if (const std::size_t colon = host.find(':'); colon != std::string_view::npos) {
+        if (host.find(':', colon + 1) != std::string_view::npos) return false;
+        name = host.substr(0, colon);
+        port = host.substr(colon + 1);
+        if (!valid_host_port(port)) return false;
+    }
+    if (name.size() == 9) {
+        bool is_lh = true;
+        static constexpr char kLocalhost[] = "localhost";
+        for (std::size_t i = 0; i < 9; ++i) {
+            if (std::tolower(static_cast<unsigned char>(name[i])) != kLocalhost[i]) {
+                is_lh = false;
+                break;
+            }
+        }
+        if (is_lh) return true;
+    }
+    return is_ipv4_loopback_literal(name);
 }
 
 void set_socket_timeouts(sock_t s, int timeout_ms) {
@@ -140,6 +210,7 @@ bool send_all(sock_t s, const std::string& data, const std::atomic<bool>& runnin
 struct Request {
     std::string method, path, query;
     std::map<std::string, std::string> headers;  // lower-case names
+    bool duplicate_host = false;
     std::string header(const std::string& k) const {
         auto it = headers.find(k);
         return it == headers.end() ? std::string() : it->second;
@@ -213,7 +284,9 @@ bool read_request(sock_t s, Request& r, const std::atomic<bool>& running, int ti
             std::string v = h.substr(colon + 1);
             while (!v.empty() && v.front() == ' ') v.erase(0, 1);
             while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
-            r.headers[lower(h.substr(0, colon))] = v;
+            const std::string key = lower(h.substr(0, colon));
+            if (key == "host" && r.headers.count("host")) r.duplicate_host = true;
+            r.headers[key] = v;
         }
         p = next;
     }
@@ -317,6 +390,13 @@ bool HttpServer::start(std::string& err) {
     getsockname(s, reinterpret_cast<sockaddr*>(&ss), &sl);
     bound_port_ = ntohs(ss.ss_family == AF_INET6 ? reinterpret_cast<sockaddr_in6*>(&ss)->sin6_port
                                                  : reinterpret_cast<sockaddr_in*>(&ss)->sin_port);
+    if (ss.ss_family == AF_INET) {
+        is_loopback_bind_ = (ntohl(reinterpret_cast<sockaddr_in*>(&ss)->sin_addr.s_addr) >> 24) == 127;
+    } else if (ss.ss_family == AF_INET6) {
+        is_loopback_bind_ = IN6_IS_ADDR_LOOPBACK(&reinterpret_cast<sockaddr_in6*>(&ss)->sin6_addr) != 0;
+    } else {
+        is_loopback_bind_ = false;
+    }
     listen_fd_ = static_cast<std::intptr_t>(s);
     running_ = true;
     acceptor_ = std::thread([this] { accept_loop(); });
@@ -525,7 +605,6 @@ void HttpServer::handle(std::intptr_t fd) {
     if (!origin.empty())
         origin_ok = std::find(opts_.cors_origins.begin(), opts_.cors_origins.end(), origin) != opts_.cors_origins.end();
     std::string cors;
-    if (!origin.empty() && origin_ok) cors = "Access-Control-Allow-Origin: " + origin + "\r\nVary: Origin\r\n";
 
     auto respond = [&](int code, const std::string& type, const std::string& body, const std::string& extra = "") {
         std::string h = "HTTP/1.1 " + std::to_string(code) + " " + reason(code) + "\r\n";
@@ -545,6 +624,15 @@ void HttpServer::handle(std::intptr_t fd) {
         e.set("error", inner);
         respond(code, "application/json", e.dump(), extra);
     };
+
+    if (is_loopback_bind_) {
+        const auto host_it = req.headers.find("host");
+        if (req.duplicate_host || host_it == req.headers.end() || !is_loopback_host_header(host_it->second)) {
+            return error(403, "forbidden_host",
+                         "Host header must name a 127.x.y.z address, localhost or [::1] on a loopback bind");
+        }
+    }
+    if (!origin.empty() && origin_ok) cors = "Access-Control-Allow-Origin: " + origin + "\r\nVary: Origin\r\n";
 
     if (!origin_ok) return error(403, "forbidden_origin", "origin not in the allowlist (--cors-origin)");
     if (req.method == "OPTIONS") {
@@ -585,9 +673,6 @@ void HttpServer::handle(std::intptr_t fd) {
 
     std::string last = req.header("last-event-id");
     if (last.empty()) last = url_decode(req.param("last_event_id"));
-    if (!valid_resume_cursor(last))
-        return error(400, "invalid_last_event_id",
-                     "last_event_id must be event ids like <instance>-<seq> or <instance>-s<seq>, comma-separated");
     Cursor cur = hub_.subscribe(last, req.param("since") == "now");
 
     std::string h = "HTTP/1.1 200 OK\r\nContent-Type: ";

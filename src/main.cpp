@@ -23,6 +23,16 @@
 #include "si_link.hpp"
 #include "telemetry.hpp"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #ifndef XRAY_VERSION
 #define XRAY_VERSION "0.2.0"
 #endif
@@ -33,6 +43,40 @@ namespace {
 
 std::atomic<bool> g_stop{false};
 void on_signal(int) { g_stop = true; }
+
+#if defined(_WIN32)
+std::atomic<bool> g_attach_done{true};
+
+BOOL WINAPI on_console_ctrl(DWORD ctrl) {
+    switch (ctrl) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            g_stop = true;
+            if (ctrl == CTRL_CLOSE_EVENT || ctrl == CTRL_LOGOFF_EVENT || ctrl == CTRL_SHUTDOWN_EVENT) {
+                for (int i = 0; i < 200 && !g_attach_done.load(); ++i) Sleep(20);
+            }
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+struct AttachCtrlGuard {
+    AttachCtrlGuard() {
+        g_attach_done = false;
+        SetConsoleCtrlHandler(on_console_ctrl, TRUE);
+    }
+    ~AttachCtrlGuard() {
+        g_attach_done = true;
+        SetConsoleCtrlHandler(on_console_ctrl, FALSE);
+    }
+};
+#else
+struct AttachCtrlGuard {};
+#endif
 
 const char* kUsage =
     "sonder-xray " XRAY_VERSION " - live GGUF tensor residency for a running inference process\n"
@@ -100,7 +144,7 @@ int cmd_gguf(int argc, char** argv) {
     GgufError err;
     auto m = read_gguf(argv[2], err);
     if (!m) {
-        std::fprintf(stderr, "%s\n", err.message.c_str());
+        std::fprintf(stderr, "%s: %s\n", sanitize_terminal(argv[2]).c_str(), sanitize_terminal(err.message).c_str());
         return 1;
     }
     if (json) {
@@ -127,9 +171,9 @@ int cmd_gguf(int argc, char** argv) {
         std::cout << o.dump() << "\n";
         return 0;
     }
-    std::printf("%s  arch=%s  GGUF v%u  %s  %zu tensors  %d layers  data at %llu\n", argv[2], m->architecture.c_str(),
-                m->version, human_bytes(m->file_bytes).c_str(), m->tensors.size(), m->layer_count,
-                static_cast<unsigned long long>(m->data_offset));
+    std::printf("%s  arch=%s  GGUF v%u  %s  %zu tensors  %d layers  data at %llu\n", sanitize_terminal(argv[2]).c_str(),
+                sanitize_terminal(m->architecture).c_str(), m->version, human_bytes(m->file_bytes).c_str(),
+                m->tensors.size(), m->layer_count, static_cast<unsigned long long>(m->data_offset));
     std::map<std::string, std::uint64_t> groups;
     for (const auto& t : m->tensors) groups[t.group] += t.bytes;
     for (const auto& [g, b] : groups) std::printf("  %-7s %s\n", g.c_str(), human_bytes(b).c_str());
@@ -231,11 +275,12 @@ int cmd_attach(int argc, char** argv) {
     std::string err;
     if (!a.si_ready.empty()) {
         auto r = read_ready_file(a.si_ready, err);
+        // The ready file is untrusted input and its error text can quote it.
         if (!r) {
-            std::fprintf(stderr, "%s\n", err.c_str());
+            std::fprintf(stderr, "%s\n", sanitize_terminal(err).c_str());
             return 1;
         }
-        if (!err.empty()) std::fprintf(stderr, "warning: %s\n", err.c_str());
+        if (!err.empty()) std::fprintf(stderr, "warning: %s\n", sanitize_terminal(err).c_str());
         err.clear();
         si = *r;
         if (a.si_url.empty()) a.si_url = si.url;
@@ -243,13 +288,10 @@ int cmd_attach(int argc, char** argv) {
     auto refresh_si = [&](bool report) {
         if (a.si_url.empty()) return false;
         std::string e;
-        int status = 0;
-        auto h = http_get_json(a.si_url + "/v1/sonder/health", a.si_token, e, &status);
-        if (!h) {
-            if (report) std::fprintf(stderr, "Sonder-Inference health: %s\n", e.c_str());
+        if (!fetch_si_health(a.si_url, a.si_token, si, e)) {
+            if (report) std::fprintf(stderr, "Sonder-Inference health: %s\n", sanitize_terminal(e).c_str());
             return false;
         }
-        apply_health(*h, si);
         return true;
     };
     refresh_si(true);
@@ -279,6 +321,7 @@ int cmd_attach(int argc, char** argv) {
         return 1;
     }
 
+    [[maybe_unused]] AttachCtrlGuard ctrl_guard;  // an empty stub off Windows
     TelemetryHub hub(make_identity(XRAY_VERSION), 8192);
     CollectorOptions copts;
     copts.table_interval_s = a.table_interval_s;
