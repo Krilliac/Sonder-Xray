@@ -235,6 +235,8 @@ int cmd_attach(int argc, char** argv) {
             std::fprintf(stderr, "%s\n", err.c_str());
             return 1;
         }
+        if (!err.empty()) std::fprintf(stderr, "warning: %s\n", err.c_str());
+        err.clear();
         si = *r;
         if (a.si_url.empty()) a.si_url = si.url;
     }

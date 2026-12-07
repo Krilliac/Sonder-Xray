@@ -496,17 +496,29 @@ TEST("si link: read_ready_file validates loopback URL and pid bounds") {
     {
         TempFileGuard f("xray_ready_ssrf.json", R"({"pid":1234,"url":"http://127.attacker.invalid:80"})");
         err.clear();
-        CHECK(!read_ready_file(f.path, err).has_value());
+        auto r = read_ready_file(f.path, err);
+        REQUIRE(r.has_value());
+        CHECK(r->url.empty());
+        CHECK_EQ(r->pid, 1234u);
+        CHECK(!err.empty());
     }
     {
         TempFileGuard f("xray_ready_crlf.json", "{\"pid\":1234,\"url\":\"http://127.0.0.1:11437/a\\r\\nX-Evil: 1\"}");
         err.clear();
-        CHECK(!read_ready_file(f.path, err).has_value());
+        auto r = read_ready_file(f.path, err);
+        REQUIRE(r.has_value());
+        CHECK(r->url.empty());
+        CHECK_EQ(r->pid, 1234u);
+        CHECK(!err.empty());
     }
     {
         TempFileGuard f("xray_ready_path.json", R"({"pid":1234,"url":"http://127.0.0.1:11437/admin"})");
         err.clear();
-        CHECK(!read_ready_file(f.path, err).has_value());
+        auto r = read_ready_file(f.path, err);
+        REQUIRE(r.has_value());
+        CHECK(r->url.empty());
+        CHECK_EQ(r->pid, 1234u);
+        CHECK(!err.empty());
     }
     {
         TempFileGuard f("xray_ready_negpid.json", R"({"pid":-5,"url":"http://127.0.0.1:11437"})");

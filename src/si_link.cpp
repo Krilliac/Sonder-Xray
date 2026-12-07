@@ -449,12 +449,19 @@ std::optional<SiInfo> read_ready_file(const std::string& path, std::string& err)
 
     auto j = Json::parse(raw, &err);
     if (!j) return std::nullopt;
+    err.clear();  // drop messages from earlier open retries; on success err only carries a warning
     SiInfo info;
     if (const Json* u = j->get("url"); u && u->is_string()) {
         if (!u->str().empty()) {
             ParsedLoopbackUrl parsed;
-            if (!parse_loopback_url(u->str(), parsed, err, /*allow_path=*/false)) return std::nullopt;
-            info.url = parsed.origin;
+            std::string url_err;
+            if (parse_loopback_url(u->str(), parsed, url_err, /*allow_path=*/false)) {
+                info.url = parsed.origin;
+            } else {
+                // Not fatal: SI may be bound to a LAN address. Drop the URL (never contact a
+                // non-loopback host) and keep the pid; the caller prints err as a warning.
+                err = "ignoring ready file url (" + url_err + "); attaching by pid only";
+            }
         }
     }
     if (const Json* p = j->get("pid"); p && p->is_number()) {
