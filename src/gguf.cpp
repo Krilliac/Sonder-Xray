@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <limits>
 #include <string>
+#include <string_view>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -485,11 +486,18 @@ std::optional<GgufModel> read_gguf_impl(const std::string& path, bool reject_rep
         return std::nullopt;
     }
     if (reject_reparse) {
+        // O_NOFOLLOW only refuses a symlink as the last component. The kernel's name for
+        // the file actually opened (/proc/self/fd/N, read from this fd, so no second
+        // lookup of `path` that could race a rename) must equal the absolute, normalised
+        // path asked for; a symlinked directory on the way makes them differ. Without
+        // /proc, or for a name that does not fit, the check fails closed.
         std::error_code ec;
         const std::string want = std::filesystem::absolute(path, ec).lexically_normal().string();
-        char* resolved = ::realpath(path.c_str(), nullptr);
-        const bool match = !ec && resolved != nullptr && want == resolved;
-        std::free(resolved);
+        const std::string link = "/proc/self/fd/" + std::to_string(fd);
+        std::string got(4096, '\0');
+        const ssize_t n = ::readlink(link.c_str(), got.data(), got.size());
+        const bool match = !ec && n > 0 && static_cast<std::size_t>(n) < got.size() &&
+                           want == std::string_view(got.data(), static_cast<std::size_t>(n));
         if (!match) {
             err.message = "refusing to follow symlink or junction";
             return std::nullopt;

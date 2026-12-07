@@ -2480,12 +2480,15 @@ TEST("collector: M10-08 isolates ETW session names, filters foreign PIDs, and su
     CHECK(s1.find(L"1234") != std::wstring::npos);
     CHECK(s2.find(L"5678") != std::wstring::npos);
 
-    // Part 2: Foreign valid PID must NOT match via recycled TID fallback; unknown/System PID may.
+    // Part 2: A fault matches on the header PID or on a known target thread, whatever PID
+    // the header carries (the header is not established to name the faulting process).
     CHECK(etw_fault_matches_target(1000, 1000, false));
     CHECK(etw_fault_matches_target(0xFFFFFFFFu, 1000, true));
     CHECK(etw_fault_matches_target(4, 1000, true));
     CHECK(etw_fault_matches_target(0, 1000, true));
-    CHECK(!etw_fault_matches_target(2000, 1000, true));  // valid foreign PID + recycled TID -> reject!
+    CHECK(etw_fault_matches_target(2000, 1000, true));
+    CHECK(!etw_fault_matches_target(2000, 1000, false));
+    CHECK(!etw_fault_matches_target(0xFFFFFFFFu, 1000, false));
 
     // Part 3: Collector detects a stopped/failed tracer instead of emitting silent zeros.
     Rig r("xray_m1008_dead.gguf", 4, CollectorOptions{}, true);
@@ -2514,6 +2517,94 @@ TEST("collector: M10-08 isolates ETW session names, filters foreign PIDs, and su
     const auto tabs2 = collect(evs, "xray.model.tensors");
     REQUIRE(tabs2.size() == 1);
     CHECK(tabs2[0]->get("attributes")->get("tensors")->items()[0].get("hard_faults_total") == nullptr);
+}
+
+TEST("faults: ETW session owner PID parses only X-ray's own per-PID names") {
+    CHECK_EQ(etw_session_owner_pid(etw_session_name(1234)), 1234u);
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-1"), 1u);
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-4294967295"), 4294967295u);
+    CHECK_EQ(etw_session_owner_pid(etw_session_name(4294967295u)), 4294967295u);
+    // Not ours, or malformed: 0.
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults"), 0u);           // legacy name: no PID
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-"), 0u);          // empty suffix
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-0"), 0u);         // PID 0
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-0123"), 0u);      // leading zero
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-+12"), 0u);       // sign
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults--12"), 0u);
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-12a"), 0u);       // trailing junk
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-12 "), 0u);
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-4294967296"), 0u);   // > UINT32_MAX
+    CHECK_EQ(etw_session_owner_pid(L"SonderXrayHardFaults-99999999999"), 0u);  // 11 digits
+    CHECK_EQ(etw_session_owner_pid(L"sonderxrayhardfaults-12"), 0u);        // case matters
+    CHECK_EQ(etw_session_owner_pid(L"XSonderXrayHardFaults-12"), 0u);
+    CHECK_EQ(etw_session_owner_pid(L"NT Kernel Logger"), 0u);
+    CHECK_EQ(etw_session_owner_pid(L""), 0u);
+}
+
+namespace {
+EtwOwnerState fake_owner_state(std::uint32_t pid) {
+    switch (pid) {
+        case 100: return EtwOwnerState::live_xray;
+        case 200: return EtwOwnerState::live_other;
+        case 300: return EtwOwnerState::dead;
+        case 400: return EtwOwnerState::unknown;
+        default: return EtwOwnerState::dead;
+    }
+}
+EtwOwnerState must_not_be_asked(std::uint32_t) {
+    check::fail(__FILE__, __LINE__, "owner_state consulted for a name that needs no lookup");
+    return EtwOwnerState::dead;
+}
+}  // namespace
+
+TEST("faults: stale ETW sessions are the legacy name and dead or reused per-PID owners only") {
+    const std::uint32_t self = 500;
+    // Legacy fixed name from before per-PID sessions: always stale, no lookup.
+    CHECK(etw_session_is_stale(L"SonderXrayHardFaults", self, &must_not_be_asked));
+    // Our own session is never stale, no lookup.
+    CHECK(!etw_session_is_stale(etw_session_name(self), self, &must_not_be_asked));
+    // A live X-ray's session is kept.
+    CHECK(!etw_session_is_stale(etw_session_name(100), self, &fake_owner_state));
+    // The PID is alive but is not an X-ray (PID reuse): stale.
+    CHECK(etw_session_is_stale(etw_session_name(200), self, &fake_owner_state));
+    // The owner is gone: stale.
+    CHECK(etw_session_is_stale(etw_session_name(300), self, &fake_owner_state));
+    // Could not tell (access denied): kept.
+    CHECK(!etw_session_is_stale(etw_session_name(400), self, &fake_owner_state));
+    // Names that are not X-ray's are never touched, no lookup.
+    CHECK(!etw_session_is_stale(L"NT Kernel Logger", self, &must_not_be_asked));
+    CHECK(!etw_session_is_stale(L"SonderXrayHardFaults-0300", self, &must_not_be_asked));
+    CHECK(!etw_session_is_stale(L"SonderXrayHardFaults-300x", self, &must_not_be_asked));
+    CHECK(!etw_session_is_stale(L"Eventlog-Security", self, &must_not_be_asked));
+    // Without a way to look owners up nothing per-PID is stopped.
+    CHECK(!etw_session_is_stale(etw_session_name(300), self, nullptr));
+}
+
+TEST("faults: X-ray image check compares file names case-insensitively") {
+    const std::wstring own = L"C:\\tools\\xray\\sonder-xray.exe";
+    CHECK(is_xray_image(L"D:\\other\\place\\SONDER-XRAY.EXE", own));
+    CHECK(is_xray_image(L"sonder-xray.exe", L""));
+    CHECK(is_xray_image(L"\\\\?\\C:\\a\\renamed-xray.exe", L"C:\\b\\Renamed-Xray.exe"));  // a renamed X-ray
+    CHECK(!is_xray_image(L"C:\\Windows\\System32\\svchost.exe", own));
+    CHECK(!is_xray_image(L"C:\\x\\sonder-xray.exe.bak", own));
+    CHECK(!is_xray_image(L"C:\\sonder-xray.exe\\", own));  // a directory, no file name
+    CHECK(!is_xray_image(L"", own));
+}
+
+TEST("faults: thread snapshot keeps threads started during it and drops those that ended") {
+    // Snapshot saw 1, 2, 3. While it was taken: 4 started, 2 ended, 5 started then
+    // ended, 3 ended and its TID was reused by a new thread of the target.
+    std::unordered_set<std::uint32_t> snap{1, 2, 3};
+    merge_thread_snapshot(snap, {{4, true}, {2, false}, {5, true}, {5, false}, {3, false}, {3, true}});
+    CHECK_EQ(snap, (std::unordered_set<std::uint32_t>{1, 3, 4}));
+    // No events: the snapshot stands as taken.
+    std::unordered_set<std::uint32_t> same{7, 8};
+    merge_thread_snapshot(same, {});
+    CHECK_EQ(same, (std::unordered_set<std::uint32_t>{7, 8}));
+    // An end for a TID the snapshot lacks is harmless.
+    std::unordered_set<std::uint32_t> lack{1};
+    merge_thread_snapshot(lack, {{9, false}});
+    CHECK_EQ(lack, (std::unordered_set<std::uint32_t>{1}));
 }
 
 TEST("collector: M10-09 omits full host path from xray.model.unreadable reason") {

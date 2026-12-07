@@ -275,11 +275,12 @@ int cmd_attach(int argc, char** argv) {
     std::string err;
     if (!a.si_ready.empty()) {
         auto r = read_ready_file(a.si_ready, err);
+        // The ready file is untrusted input and its error text can quote it.
         if (!r) {
-            std::fprintf(stderr, "%s\n", err.c_str());
+            std::fprintf(stderr, "%s\n", sanitize_terminal(err).c_str());
             return 1;
         }
-        if (!err.empty()) std::fprintf(stderr, "warning: %s\n", err.c_str());
+        if (!err.empty()) std::fprintf(stderr, "warning: %s\n", sanitize_terminal(err).c_str());
         err.clear();
         si = *r;
         if (a.si_url.empty()) a.si_url = si.url;
@@ -320,7 +321,7 @@ int cmd_attach(int argc, char** argv) {
         return 1;
     }
 
-    AttachCtrlGuard ctrl_guard;
+    [[maybe_unused]] AttachCtrlGuard ctrl_guard;  // an empty stub off Windows
     TelemetryHub hub(make_identity(XRAY_VERSION), 8192);
     CollectorOptions copts;
     copts.table_interval_s = a.table_interval_s;

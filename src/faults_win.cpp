@@ -1,5 +1,80 @@
 #include "faults.hpp"
 
+#include <limits>
+
+namespace xray {
+
+namespace {
+constexpr std::wstring_view kSessionPrefix = L"SonderXrayHardFaults-";
+
+wchar_t ascii_lower(wchar_t c) { return c >= L'A' && c <= L'Z' ? static_cast<wchar_t>(c - L'A' + L'a') : c; }
+
+bool ascii_iequal(std::wstring_view a, std::wstring_view b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (ascii_lower(a[i]) != ascii_lower(b[i])) return false;
+    return true;
+}
+
+std::wstring_view file_name_of(std::wstring_view path) {
+    const auto slash = path.find_last_of(L"\\/");
+    return slash == std::wstring_view::npos ? path : path.substr(slash + 1);
+}
+}  // namespace
+
+std::wstring etw_session_name(std::uint32_t self_pid) {
+    return std::wstring(kSessionPrefix) + std::to_wstring(self_pid);
+}
+
+std::uint32_t etw_session_owner_pid(std::wstring_view name) {
+    if (name.size() <= kSessionPrefix.size() || name.substr(0, kSessionPrefix.size()) != kSessionPrefix) return 0;
+    const std::wstring_view digits = name.substr(kSessionPrefix.size());
+    if (digits.size() > 10 || digits[0] == L'0') return 0;
+    std::uint64_t v = 0;
+    for (const wchar_t c : digits) {
+        if (c < L'0' || c > L'9') return 0;
+        v = v * 10 + static_cast<std::uint64_t>(c - L'0');  // at most 10 digits: cannot overflow 64 bits
+    }
+    if (v > std::numeric_limits<std::uint32_t>::max()) return 0;
+    return static_cast<std::uint32_t>(v);
+}
+
+bool etw_session_is_stale(std::wstring_view name, std::uint32_t self_pid, EtwOwnerState (*owner_state)(std::uint32_t)) {
+    if (name == kLegacyEtwSessionName) return true;
+    const std::uint32_t owner = etw_session_owner_pid(name);
+    if (owner == 0 || owner == self_pid || owner_state == nullptr) return false;
+    const EtwOwnerState st = owner_state(owner);
+    return st == EtwOwnerState::dead || st == EtwOwnerState::live_other;
+}
+
+bool is_xray_image(std::wstring_view image_path, std::wstring_view own_image_path) {
+    const std::wstring_view file = file_name_of(image_path);
+    if (file.empty()) return false;
+    if (ascii_iequal(file, L"sonder-xray.exe")) return true;
+    const std::wstring_view own = file_name_of(own_image_path);
+    return !own.empty() && ascii_iequal(file, own);
+}
+
+bool etw_fault_matches_target(std::uint32_t event_pid, std::uint32_t target_pid, bool tid_in_target) {
+    // The PageFault_HardFault payload carries the faulting thread's id (TThreadId) besides
+    // the header's ProcessId, and nothing in this repo establishes that the header always
+    // names the faulting process, so a fault on a known target thread counts whatever the
+    // header says (the behaviour before per-PID sessions). TID reuse is bounded by the
+    // Thread End events of the same session, which erase a TID once delivered.
+    return event_pid == target_pid || tid_in_target;
+}
+
+void merge_thread_snapshot(std::unordered_set<std::uint32_t>& snapshot, const std::vector<ThreadEvent>& during) {
+    for (const ThreadEvent& e : during) {
+        if (e.started)
+            snapshot.insert(e.tid);
+        else
+            snapshot.erase(e.tid);
+    }
+}
+
+}  // namespace xray
+
 #if defined(_WIN32)
 
 #ifndef NOMINMAX
@@ -17,9 +92,11 @@
 #include <cstddef>
 #include <chrono>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <thread>
 #include <unordered_set>
+#include <vector>
 
 #include "winutil.hpp"
 
@@ -75,6 +152,78 @@ void init_props(Props& pr) {
     pr.p.LoggerNameOffset = offsetof(Props, name);
 }
 
+std::wstring own_image_path() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (int i = 0; i < 6; ++i) {
+        const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n == 0) return {};
+        if (n < buf.size()) {
+            buf.resize(n);
+            return buf;
+        }
+        buf.resize(buf.size() * 2);
+    }
+    return {};
+}
+
+// Liveness and image of the process that owns a per-PID session name. The image check
+// catches PID reuse: a live process under that PID that is not an X-ray cannot own it.
+EtwOwnerState xray_owner_state(std::uint32_t pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return GetLastError() == ERROR_INVALID_PARAMETER ? EtwOwnerState::dead : EtwOwnerState::unknown;
+    EtwOwnerState st = EtwOwnerState::unknown;
+    DWORD code = 0;
+    if (GetExitCodeProcess(h, &code) && code != STILL_ACTIVE) {
+        st = EtwOwnerState::dead;
+    } else {
+        std::wstring img(32768, L'\0');
+        DWORD n = static_cast<DWORD>(img.size());
+        if (QueryFullProcessImageNameW(h, 0, img.data(), &n)) {
+            img.resize(n);
+            static const std::wstring own = own_image_path();
+            st = is_xray_image(img, own) ? EtwOwnerState::live_xray : EtwOwnerState::live_other;
+        }
+    }
+    CloseHandle(h);
+    return st;
+}
+
+// Stops X-ray hard-fault sessions left behind by an X-ray that crashed or was killed:
+// kernel system-logger sessions outlive their process and only a few can exist at once.
+// Best effort: enumeration or stop failures are ignored (only the first kMaxSessions
+// sessions are looked at), and the following StartTrace reports the real error if no
+// session can be had. Runs once per tracer start; allocates about 270 KiB, freed on return.
+void stop_stale_sessions(std::uint32_t self_pid) {
+    struct Slot {
+        EVENT_TRACE_PROPERTIES p;
+        wchar_t logger[1024];  // ETW session names are at most 1024 characters
+        wchar_t file[1024];
+    };
+    constexpr ULONG kMaxSessions = 64;  // the default ETW session limit
+    std::vector<Slot> slots(kMaxSessions);
+    std::vector<PEVENT_TRACE_PROPERTIES> ptrs(kMaxSessions);
+    for (ULONG i = 0; i < kMaxSessions; ++i) {
+        std::memset(&slots[i], 0, sizeof(Slot));
+        slots[i].p.Wnode.BufferSize = sizeof(Slot);
+        slots[i].p.LoggerNameOffset = offsetof(Slot, logger);
+        slots[i].p.LogFileNameOffset = offsetof(Slot, file);
+        ptrs[i] = &slots[i].p;
+    }
+    ULONG count = 0;
+    const ULONG st = QueryAllTracesW(ptrs.data(), kMaxSessions, &count);
+    if (st != ERROR_SUCCESS && st != ERROR_MORE_DATA) return;
+    if (count > kMaxSessions) count = kMaxSessions;
+    for (ULONG i = 0; i < count; ++i) {
+        Slot& s = slots[i];
+        s.logger[std::size(s.logger) - 1] = L'\0';
+        const std::wstring name(s.logger);
+        if (!etw_session_is_stale(name, self_pid, &xray_owner_state)) continue;
+        Props pr;
+        init_props(pr);
+        ControlTraceW(0, name.c_str(), &pr.p, EVENT_TRACE_CONTROL_STOP);
+    }
+}
+
 class EtwTracer final : public FaultTracer {
 public:
     explicit EtwTracer(std::uint32_t pid)
@@ -97,9 +246,12 @@ public:
     }
 
     bool start(std::string& err) {
+        // Sessions of X-rays that died without stopping theirs (the legacy fixed name, or a
+        // per-PID name whose process is gone or was reused), then one left under our own
+        // PID by an earlier process that had it. A live X-ray's session is never touched.
+        stop_stale_sessions(GetCurrentProcessId());
         Props pr;
         init_props(pr);
-        // Stop only any stale session from an earlier crashed process with our own PID.
         ControlTraceW(0, session_name_.c_str(), &pr.p, EVENT_TRACE_CONTROL_STOP);
         init_props(pr);
         const ULONG st = StartTraceW(&session_, session_name_.c_str(), &pr.p);
@@ -195,6 +347,7 @@ private:
         } else {
             threads_.erase(tid);
         }
+        if (snapshot_open_ && proc_id == pid_) during_snapshot_.push_back({tid, started});
     }
 
     void hard_fault(PEVENT_RECORD r) {
@@ -223,17 +376,34 @@ private:
         return threads_.count(tid) != 0;
     }
 
+    // Replaces the thread set with a fresh snapshot. ETW Thread Start/End events of the
+    // target that arrive while the snapshot is being taken are recorded and folded in
+    // afterwards (merge_thread_snapshot), so a thread that started after the snapshot was
+    // captured is not dropped and one that ended after it is not resurrected. Called from
+    // start() before the consumer and refresher exist, then only by the refresher thread,
+    // so two refreshes never overlap.
     void refresh_threads() {
+        {
+            std::lock_guard<std::mutex> l(tmu_);
+            during_snapshot_.clear();
+            snapshot_open_ = true;
+        }
         std::unordered_set<std::uint32_t> t;
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if (snap == INVALID_HANDLE_VALUE) return;
-        THREADENTRY32 te{};
-        te.dwSize = sizeof te;
-        for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
-            if (te.th32OwnerProcessID == pid_) t.insert(te.th32ThreadID);
-        CloseHandle(snap);
+        if (snap != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 te{};
+            te.dwSize = sizeof te;
+            for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
+                if (te.th32OwnerProcessID == pid_) t.insert(te.th32ThreadID);
+            CloseHandle(snap);
+        }
         std::lock_guard<std::mutex> l(tmu_);
-        threads_.swap(t);
+        snapshot_open_ = false;
+        if (snap != INVALID_HANDLE_VALUE) {
+            merge_thread_snapshot(t, during_snapshot_);
+            threads_.swap(t);
+        }
+        during_snapshot_.clear();
     }
 
     std::uint32_t pid_;
@@ -248,23 +418,13 @@ private:
     std::string failure_reason_;
     std::mutex mu_, tmu_;
     std::vector<HardFault> pending_;
-    std::unordered_set<std::uint32_t> threads_;
+    std::unordered_set<std::uint32_t> threads_;          // guarded by tmu_
+    bool snapshot_open_ = false;                         // guarded by tmu_
+    std::vector<ThreadEvent> during_snapshot_;           // guarded by tmu_; only while snapshot_open_
     std::atomic<std::uint64_t> dropped_{0};
 };
 
 }  // namespace
-
-std::wstring etw_session_name(std::uint32_t self_pid) {
-    return L"SonderXrayHardFaults-" + std::to_wstring(self_pid);
-}
-
-bool etw_fault_matches_target(std::uint32_t event_pid, std::uint32_t target_pid, bool tid_in_target) {
-    if (event_pid == target_pid) return true;
-    // Only fall back to TID matching when the kernel event carries no specific user PID
-    // (Idle=0, System=4, or unknown=0xFFFFFFFF). A different valid PID must not match a recycled TID.
-    if (event_pid != 0 && event_pid != 4 && event_pid != 0xFFFFFFFFu) return false;
-    return tid_in_target;
-}
 
 std::unique_ptr<FaultTracer> start_fault_tracer(std::uint32_t pid, std::string& err) {
     auto t = std::make_unique<EtwTracer>(pid);
@@ -277,16 +437,6 @@ std::unique_ptr<FaultTracer> start_fault_tracer(std::uint32_t pid, std::string& 
 #else
 
 namespace xray {
-std::wstring etw_session_name(std::uint32_t self_pid) {
-    return L"SonderXrayHardFaults-" + std::to_wstring(self_pid);
-}
-
-bool etw_fault_matches_target(std::uint32_t event_pid, std::uint32_t target_pid, bool tid_in_target) {
-    if (event_pid == target_pid) return true;
-    if (event_pid != 0 && event_pid != 4 && event_pid != 0xFFFFFFFFu) return false;
-    return tid_in_target;
-}
-
 std::unique_ptr<FaultTracer> start_fault_tracer(std::uint32_t, std::string& err) {
     err = "hard-fault tracing is implemented for Windows (ETW) only";
     return nullptr;

@@ -73,14 +73,23 @@ public:
     const std::vector<Json>& items() const { return arr_; }
     const std::vector<std::pair<std::string, Json>>& members() const { return obj_; }
     const std::string& str() const { return s_; }
+    // A double outside the target range saturates (NaN reads 0): converting it directly
+    // would be undefined behaviour, and the parser turns integers beyond 64 bits into doubles.
     long long as_int() const {
-        if (t_ == Type::number) return static_cast<long long>(d_);
+        if (t_ == Type::number) {
+            if (!(d_ == d_)) return 0;
+            if (d_ >= 9223372036854775808.0) return std::numeric_limits<long long>::max();
+            if (d_ < -9223372036854775808.0) return std::numeric_limits<long long>::min();
+            return static_cast<long long>(d_);
+        }
         if (t_ == Type::uinteger) return static_cast<long long>(u_);
         return i_;
     }
     unsigned long long as_uint() const {
         if (t_ == Type::uinteger) return u_;
         if (t_ == Type::integer) return static_cast<unsigned long long>(i_);
+        if (!(d_ == d_) || d_ <= -1.0) return 0;
+        if (d_ >= 18446744073709551616.0) return std::numeric_limits<unsigned long long>::max();
         return static_cast<unsigned long long>(d_);
     }
     double as_double() const {

@@ -238,11 +238,20 @@ struct Parser {
             } else {
                 errno = 0;
                 const long long iv = std::strtoll(num.c_str(), &end, 10);
-                if (errno == ERANGE && !num.empty() && num[0] != '-') {
-                    errno = 0;
-                    const unsigned long long uv = std::strtoull(num.c_str(), &end, 10);
-                    if (errno == ERANGE) return false;
-                    out = Json(uv);
+                if (errno == ERANGE) {
+                    // Beyond int64: a non-negative value up to UINT64_MAX stays an exact unsigned
+                    // integer; anything larger (or below INT64_MIN) becomes the nearest double,
+                    // as JSON numbers are, rather than failing the whole document.
+                    bool as_unsigned = false;
+                    if (num[0] != '-') {
+                        errno = 0;
+                        const unsigned long long uv = std::strtoull(num.c_str(), &end, 10);
+                        if (errno != ERANGE) {
+                            out = Json(uv);
+                            as_unsigned = true;
+                        }
+                    }
+                    if (!as_unsigned) out = Json(std::strtod(num.c_str(), &end));
                 } else {
                     out = Json(iv);
                 }

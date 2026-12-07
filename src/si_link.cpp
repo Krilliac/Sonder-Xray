@@ -302,7 +302,14 @@ std::optional<Json> http_get_json(const std::string& url, const std::string& tok
         err = "malformed HTTP response";
         return std::nullopt;
     }
-    if (status) *status = std::atoi(resp.c_str() + 9);
+    if (status) {
+        // "HTTP/x.y NNN" then a space or the line end; anything else leaves status 0.
+        *status = 0;
+        if (resp.compare(0, 5, "HTTP/") == 0 && resp[8] == ' ' && std::isdigit(static_cast<unsigned char>(resp[9])) &&
+            std::isdigit(static_cast<unsigned char>(resp[10])) && std::isdigit(static_cast<unsigned char>(resp[11])) &&
+            (resp[12] == ' ' || resp[12] == '\r'))
+            *status = (resp[9] - '0') * 100 + (resp[10] - '0') * 10 + (resp[11] - '0');
+    }
     std::string body = resp.substr(hdr_end + 4);
     std::string headers = resp.substr(0, hdr_end);
     for (auto& c : headers) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -325,9 +332,15 @@ bool decode_chunked_body(const std::string& body, std::string& out, std::string&
             err = "malformed chunked response: missing chunk size CRLF";
             return false;
         }
+        // The size ends at a chunk extension (';') or the line's CRLF. Searching only the
+        // size line keeps the decode linear: a search to the end of the body would rescan
+        // the rest of it for every chunk (quadratic on many small chunks).
         std::size_t size_end = eol;
-        const auto semi = body.find(';', p);
-        if (semi != std::string::npos && semi < size_end) size_end = semi;
+        for (std::size_t i = p; i < eol; ++i)
+            if (body[i] == ';') {
+                size_end = i;
+                break;
+            }
         while (size_end > p && (body[size_end - 1] == ' ' || body[size_end - 1] == '\t')) --size_end;
         if (size_end == p) {
             err = "malformed chunked response: empty chunk size";
@@ -418,7 +431,9 @@ bool fetch_si_health(const std::string& si_url, const std::string& token, SiInfo
     int status = 0;
     auto h = http_get_json(base + "/v1/sonder/health", token, err, &status);
     if (status_out) *status_out = status;
-    if (status != 0 && (status < 200 || status >= 300)) {
+    if (!h && status == 0) return false;  // no HTTP response at all: http_get_json set err
+    // Only a parsed 2xx status is success; 0 (an unparseable status line) is not.
+    if (status < 200 || status >= 300) {
         std::string detail;
         if (h && h->is_object()) {
             if (const Json* eo = h->get("error"); eo && eo->is_object()) {
@@ -427,7 +442,7 @@ bool fetch_si_health(const std::string& si_url, const std::string& token, SiInfo
                 }
             }
         }
-        err = "HTTP " + std::to_string(status) + detail;
+        err = status == 0 ? std::string("malformed HTTP status line") : "HTTP " + std::to_string(status) + detail;
         return false;
     }
     if (!h) return false;

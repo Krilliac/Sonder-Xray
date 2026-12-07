@@ -151,3 +151,37 @@ TEST("json: round trip and escaping") {
     REQUIRE(u.has_value());
     CHECK_EQ(u->str(), std::string("\xc3\xa9\xf0\x9f\x98\x80"));
 }
+
+TEST("json: integers beyond 64 bits parse as doubles instead of failing the document") {
+    // Exact up to UINT64_MAX.
+    auto top = Json::parse("{\"u\":18446744073709551615,\"i\":-9223372036854775808}");
+    REQUIRE(top.has_value());
+    CHECK(top->get("u")->type() == Json::Type::uinteger);
+    CHECK_EQ(top->get("u")->as_uint(), 18446744073709551615ull);
+    CHECK(top->get("i")->type() == Json::Type::integer);
+    CHECK_EQ(top->get("i")->as_int(), std::numeric_limits<long long>::min());
+    // One past UINT64_MAX, a huge value, and one below INT64_MIN: doubles, and the rest
+    // of the document still parses.
+    auto big = Json::parse(
+        "{\"a\":18446744073709551616,\"b\":123456789012345678901234567890,\"c\":-9223372036854775809,\"d\":7}");
+    REQUIRE(big.has_value());
+    CHECK(big->get("a")->type() == Json::Type::number);
+    CHECK(big->get("a")->as_double() == 18446744073709551616.0);
+    CHECK(big->get("b")->type() == Json::Type::number);
+    CHECK(big->get("b")->as_double() > 1.2e29 && big->get("b")->as_double() < 1.3e29);
+    CHECK(big->get("c")->type() == Json::Type::number);
+    CHECK(big->get("c")->as_double() < -9.2e18);
+    CHECK_EQ(big->get("d")->as_int(), 7LL);
+    // Reading such a double as an integer saturates instead of overflowing.
+    CHECK_EQ(big->get("b")->as_int(), std::numeric_limits<long long>::max());
+    CHECK_EQ(big->get("b")->as_uint(), std::numeric_limits<unsigned long long>::max());
+    CHECK_EQ(big->get("c")->as_int(), std::numeric_limits<long long>::min());
+    CHECK_EQ(big->get("c")->as_uint(), 0ull);
+    // A health document with an absurd pid still parses (the pid is then out of range).
+    auto h = Json::parse("{\"instance_id\":\"x\",\"process\":{\"pid\":99999999999999999999999}}");
+    REQUIRE(h.has_value());
+    CHECK_EQ(h->get("instance_id")->str(), std::string("x"));
+    // Malformed numbers still fail.
+    CHECK(!Json::parse("{\"a\":1-2}").has_value());
+    CHECK(!Json::parse("{\"a\":-}").has_value());
+}

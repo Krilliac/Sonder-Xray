@@ -679,6 +679,76 @@ TEST("si link: M10-10 rejects overflowing, truncated, and malformed chunked resp
     CHECK_EQ(ok->get("a")->as_int(), 1234LL);
 }
 
+TEST("si link: chunked decoding of many 1-byte chunks is linear") {
+    // 1M one-byte chunks (6 MB of body). Searching the whole remaining body for a chunk
+    // extension per chunk made this quadratic (about 3 TB of scanning: 400k chunks still
+    // finished in about 6 s with a vectorised find, too close to any safe bound).
+    constexpr std::size_t kChunks = 1000000;
+    std::string body;
+    body.reserve(kChunks * 6 + 5);
+    std::string want;
+    want.reserve(kChunks);
+    for (std::size_t i = 0; i < kChunks; ++i) {
+        const char c = static_cast<char>('a' + i % 26);
+        body += "1\r\n";
+        body += c;
+        body += "\r\n";
+        want += c;
+    }
+    body += "0\r\n\r\n";
+    std::string out, err;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = decode_chunked_body(body, out, err);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(ok);
+    CHECK(out == want);
+    // Linear takes milliseconds; the bound only has to catch the quadratic scan.
+    CHECK(secs < 10.0);
+    // A chunk extension is still honoured, and a ';' in a later chunk's data is not
+    // taken for an extension of an earlier size line.
+    CHECK(decode_chunked_body("2;name=v\r\nab\r\n3\r\n;;;\r\n0\r\n\r\n", out, err));
+    CHECK_EQ(out, std::string("ab;;;"));
+    CHECK(!decode_chunked_body("2\r\na;b\r\n0\r\n\r\n", out, err));  // 2 bytes then no CRLF
+}
+
+TEST("si link: fetch_si_health accepts only a parsed 2xx status") {
+    const std::string ok_body = R"({"instance_id":"si-1","process":{"pid":777},"models":[{"id":"qwen","file":"qwen.gguf"}]})";
+    const std::string other_body = R"({"instance_id":"si-2","process":{"pid":888},"models":[]})";
+    auto mk = [](const std::string& status_line, const std::string& body) {
+        return status_line + "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+               "\r\nConnection: close\r\n\r\n" + body;
+    };
+    ScriptedLoopbackServer srv({
+        mk("HTTP/1.1 200 OK", ok_body),
+        mk("HTTP/1.1 abc Weird", other_body),  // unparseable status: was 0 and passed
+        mk("HTTP/1.1 2000 OK", other_body),     // four digits
+        mk("XTTP/1.1 200 OK", other_body),      // not HTTP
+        mk("HTTP/1.1 204", other_body),         // 2xx with no reason phrase
+    });
+    const std::string base = "http://127.0.0.1:" + std::to_string(srv.port);
+    SiInfo info;
+    std::string err;
+    int status = -1;
+    REQUIRE(fetch_si_health(base, "", info, err, &status));
+    CHECK_EQ(status, 200);
+    REQUIRE(info.models.size() == 1);
+    for (int i = 0; i < 3; ++i) {
+        err.clear();
+        status = -1;
+        CHECK(!fetch_si_health(base, "", info, err, &status));
+        CHECK_EQ(status, 0);
+        CHECK(err.find("status") != std::string::npos);
+        // The failed poll leaves the previous health untouched.
+        CHECK_EQ(info.instance_id, std::string("si-1"));
+        REQUIRE(info.models.size() == 1);
+    }
+    err.clear();
+    CHECK(fetch_si_health(base, "", info, err, &status));
+    CHECK_EQ(status, 204);
+    CHECK_EQ(info.instance_id, std::string("si-2"));
+    CHECK(info.models.empty());
+}
+
 TEST("si link: M10-11 fetch_si_health preserves linked models on non-2xx JSON errors") {
     const std::string ok_body =
         R"({"instance_id":"si-1","process":{"pid":777},"models":[{"id":"qwen","file":"qwen.gguf","model_instance_id":"mi-1"}]})";
